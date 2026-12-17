@@ -1,14 +1,13 @@
-//! The ClipCraft history panel, styled like the Windows 11 clipboard panel:
-//! a borderless rounded window with a search box, kind tabs and a list of
-//! cards. The panel only reports what the user asked for as [`PanelAction`]s;
-//! the app applies them to the store and the clipboard.
+//! The ClipCraft history panel: a borderless rounded window with a search
+//! box, underlined tabs, one compact row per entry with its Alt+N key, and a
+//! footer of key hints. The panel only reports what the user asked for as
+//! [`PanelAction`]s; the app applies them to the store and the clipboard.
 
 pub mod theme;
 
 use std::collections::HashMap;
 
-use clipcraft_core::{Entry, EntryKind, Tab, filter_entries};
-use egui::text::{LayoutJob, TextFormat};
+use clipcraft_core::{Entry, EntryKind, Tab, TextFlavor, filter_entries, text_flavor};
 use egui::{
     Align, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Modifiers, Popup, Rect,
     ResizeDirection, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
@@ -19,10 +18,13 @@ use theme::{Icon, Palette, palette};
 
 const QUICK_KEYS: [Key; 9] =
     [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-const WINDOW_PADDING: f32 = 12.0;
-const FOOTER_HEIGHT: f32 = 26.0;
-const TEXT_PREVIEW_ROWS: usize = 3;
-const THUMBNAIL_MAX: Vec2 = Vec2::new(200.0, 112.0);
+const WINDOW_RADIUS: u8 = 14;
+const WINDOW_PADDING: f32 = 14.0;
+const FOOTER_HEIGHT: f32 = 44.0;
+const ROW_HEIGHT: f32 = 46.0;
+const IMAGE_ROW_HEIGHT: f32 = 84.0;
+const LEADING_WIDTH: f32 = 30.0;
+const THUMBNAIL_MAX: Vec2 = Vec2::new(116.0, 66.0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelAction {
@@ -33,6 +35,7 @@ pub enum PanelAction {
     ClearUnpinned,
     SetPaused(bool),
     Hide,
+    Quit,
 }
 
 /// Loads the PNG thumbnail of an image entry.
@@ -49,7 +52,7 @@ pub struct HistoryPanel {
     renaming: Option<(i64, String)>,
     /// A problem to show above the list, such as a failed paste.
     status: Option<String>,
-    /// How the window is opened, e.g. "Ctrl+Alt+V", for the footer.
+    /// How the window is opened, e.g. "Ctrl+Alt+V", for the empty state.
     shortcut: Option<String>,
     thumbnails: HashMap<i64, Option<TextureHandle>>,
 }
@@ -97,20 +100,29 @@ impl HistoryPanel {
 
         let p = palette(ui);
         let window = ui.max_rect();
-        ui.painter().rect(window, CornerRadius::same(8), p.window, Stroke::new(1.0, p.window_border), StrokeKind::Inside);
-        let content = UiBuilder::new().max_rect(window.shrink(WINDOW_PADDING)).layout(Layout::top_down(Align::Min));
+        // Registered first, so every widget drawn later sits on top of it:
+        // dragging any empty part of the panel moves the window.
+        let background = ui.interact(window, ui.scope_id().with("window-drag"), Sense::drag());
+        if background.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        let radius = CornerRadius::same(WINDOW_RADIUS);
+        ui.painter().rect(window, radius, p.window, Stroke::new(1.0, p.window_border), StrokeKind::Inside);
+
+        let body = window.shrink(WINDOW_PADDING);
+        let footer_top = window.bottom() - FOOTER_HEIGHT;
+        let content = UiBuilder::new()
+            .max_rect(Rect::from_min_max(body.min, egui::pos2(body.right(), footer_top - 6.0)))
+            .layout(Layout::top_down(Align::Min));
         ui.scope_builder(content, |ui| {
-            header(ui, p, paused, &mut actions);
-            self.search(ui, p);
+            self.search(ui, p, paused, &mut actions);
+            divider(ui, p);
             self.tabs(ui, p, visible.len());
             self.status_bar(ui, p);
             self.rename_bar(ui, p);
-            let list_height = (ui.available_height() - FOOTER_HEIGHT).max(0.0);
-            ui.allocate_ui(Vec2::new(ui.available_width(), list_height), |ui| {
-                self.list(ui, p, &visible, thumbnails, &mut actions);
-            });
-            self.footer(ui, &mut actions);
+            self.list(ui, p, &visible, thumbnails, &mut actions);
         });
+        footer(ui, p, Rect::from_min_max(egui::pos2(window.left(), footer_top), window.max));
         resize_grip(ui, window, p);
         actions
     }
@@ -175,37 +187,41 @@ impl HistoryPanel {
         }
     }
 
-    fn search(&mut self, ui: &mut Ui, p: Palette) {
+    fn search(&mut self, ui: &mut Ui, p: Palette, paused: bool, actions: &mut Vec<PanelAction>) {
         let before = self.query.clone();
+        let id = ui.scope_id().with("search");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let border = if focused { p.accent.gamma_multiply(0.7) } else { p.input_border };
         let frame = Frame::new()
             .fill(p.input)
-            .stroke(Stroke::new(1.0, p.card_border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 7));
-        let shown = frame.show(ui, |ui| {
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin { left: 12, right: 6, top: 7, bottom: 7 });
+        frame.show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(Icon::Search.text(ui, 14.0).color(p.text_secondary));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text(RichText::new("Search clipboard").color(p.text_secondary))
-                        .frame(Frame::NONE)
-                        .desired_width(f32::INFINITY)
-                        .font(FontId::proportional(15.0)),
-                )
-            })
-            .inner
+                ui.label(Icon::Search.text(16.0).color(p.text_secondary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let more = ui.add(icon_button(Icon::More, 14.0, p.text_secondary)).on_hover_text("More");
+                    Popup::menu(&more).show(|ui| window_menu(ui, paused, actions));
+                    if paused {
+                        pill(ui, "Paused", p.accent);
+                    }
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .id(id)
+                            .hint_text(RichText::new("Search clipboard").color(p.text_secondary))
+                            .frame(Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::proportional(16.0)),
+                    );
+                    let nothing_focused = ui.memory(|m| m.focused().is_none());
+                    if self.focus_search || (self.renaming.is_none() && nothing_focused) {
+                        edit.request_focus();
+                        self.focus_search = false;
+                    }
+                });
+            });
         });
-        let edit = shown.inner;
-        let nothing_focused = ui.memory(|m| m.focused().is_none());
-        if self.focus_search || (self.renaming.is_none() && nothing_focused) {
-            edit.request_focus();
-            self.focus_search = false;
-        }
-        if edit.has_focus() {
-            let rect = shown.response.rect;
-            let y = rect.bottom() - 1.0;
-            ui.painter().hline(rect.x_range().shrink(5.0), y, Stroke::new(2.0, p.accent));
-        }
         if before != self.query {
             self.selected = 0;
             self.scroll_to_selected = true;
@@ -213,39 +229,54 @@ impl HistoryPanel {
     }
 
     fn tabs(&mut self, ui: &mut Ui, p: Palette, count: usize) {
-        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.add_space(4.0);
             for tab in Tab::ALL {
                 let selected = self.tab == tab;
-                let (fill, color) = if selected { (p.accent, p.on_accent) } else { (Color32::TRANSPARENT, p.text) };
-                let chip = Button::new(RichText::new(tab.title()).color(color).size(13.0))
-                    .fill(fill)
-                    .corner_radius(CornerRadius::same(14))
-                    .min_size(Vec2::new(0.0, 28.0));
-                if ui.add(chip).clicked() && !selected {
+                let color = if selected { p.text } else { p.text_secondary };
+                let inner = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if tab == Tab::Pinned {
+                        ui.label(Icon::Pin.text(13.0).color(color));
+                    }
+                    let title = RichText::new(tab.title()).size(14.5).color(color);
+                    ui.add(egui::Label::new(if selected { title.strong() } else { title }).selectable(false));
+                });
+                let rect = inner.response.rect;
+                let response = ui.interact(rect, ui.scope_id().with(("tab", tab.title())), Sense::click());
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if selected {
+                    let bar = Rect::from_min_size(egui::pos2(rect.left() - 2.0, rect.bottom() + 5.0), Vec2::new(rect.width() + 4.0, 3.0));
+                    ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+                }
+                if response.clicked() && !selected {
                     self.tab = tab;
                     self.selected = 0;
                     self.scroll_to_selected = true;
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{count}")).color(p.text_secondary).size(12.0));
+                ui.label(RichText::new(count.to_string()).color(p.text_secondary).size(12.0));
             });
         });
+        ui.add_space(6.0);
     }
 
     fn status_bar(&mut self, ui: &mut Ui, p: Palette) {
         let Some(status) = self.status.clone() else { return };
-        let frame = Frame::new().fill(p.danger_fill).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(10, 8));
+        let frame = Frame::new().fill(p.danger_fill).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 8));
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let close = ui.add(icon_button(ui, Icon::Close, 11.0, p.danger));
-                if close.on_hover_text("Dismiss").clicked() {
-                    self.status = None;
-                }
-                ui.add(egui::Label::new(RichText::new(status).color(p.danger).size(12.5)).wrap());
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if ui.add(Button::new(RichText::new("✕").color(p.danger)).frame_when_inactive(false)).on_hover_text("Dismiss").clicked() {
+                        self.status = None;
+                    }
+                    ui.add(egui::Label::new(RichText::new(status).color(p.danger).size(12.5)).wrap());
+                });
             });
         });
     }
@@ -255,11 +286,11 @@ impl HistoryPanel {
         let frame = Frame::new()
             .fill(p.input)
             .stroke(Stroke::new(1.0, p.accent))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 7));
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 7));
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(Icon::Edit.text(ui, 13.0).color(p.accent));
+                ui.label(Icon::Tag.text(14.0).color(p.accent));
                 let edit = egui::TextEdit::singleline(label)
                     .hint_text(RichText::new("Label · Enter to save · Esc to cancel").color(p.text_secondary))
                     .frame(Frame::NONE)
@@ -278,19 +309,19 @@ impl HistoryPanel {
         actions: &mut Vec<PanelAction>,
     ) {
         if visible.is_empty() {
-            empty_state(ui, p, &self.query);
+            empty_state(ui, p, &self.query, self.shortcut.as_deref());
             return;
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
             for (index, entry) in visible.iter().enumerate() {
-                self.card(ui, p, index, entry, thumbnails, actions);
+                self.row(ui, p, index, entry, thumbnails, actions);
             }
         });
         self.scroll_to_selected = false;
     }
 
-    fn card(
+    fn row(
         &mut self,
         ui: &mut Ui,
         p: Palette,
@@ -299,210 +330,253 @@ impl HistoryPanel {
         thumbnails: ThumbnailSource<'_>,
         actions: &mut Vec<PanelAction>,
     ) {
+        let height = if entry.kind == EntryKind::Image { IMAGE_ROW_HEIGHT } else { ROW_HEIGHT };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
         let selected = index == self.selected;
-        let builder = UiBuilder::new().id_salt(("card", entry.id)).sense(Sense::click());
-        let card = ui.scope_builder(builder, |ui| {
-            let hovered = ui.response().hovered();
-            let stroke = if selected { Stroke::new(2.0, p.card_selected) } else { Stroke::new(1.0, p.card_border) };
-            let frame = Frame::new()
-                .fill(if hovered { p.card_hover } else { p.card })
-                .stroke(stroke)
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin { left: 10, right: 40, top: 10, bottom: 10 });
-            let rect = frame
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_top(|ui| {
-                        number_badge(ui, p, index);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            if let Some(label) = &entry.label {
-                                label_chip(ui, p, label);
-                            }
-                            self.card_body(ui, p, entry, thumbnails);
-                        });
-                    });
-                })
-                .response
-                .rect;
-            card_buttons(ui, p, rect, entry, actions, &mut self.renaming);
-        });
-        let response = card.response;
         if selected && self.scroll_to_selected {
             response.scroll_to_me(None);
-        }
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if response.clicked() {
             actions.push(PanelAction::Paste(entry.id));
         }
-        response.context_menu(|ui| entry_menu(ui, entry, actions, &mut self.renaming));
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        // The pointer may be over the row's own buttons, which take the hover.
+        let pointer_inside = ui.rect_contains_pointer(rect);
+        let fill = if selected {
+            p.row_selected
+        } else if pointer_inside {
+            p.row_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        if selected {
+            let bar = Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 10.0), egui::pos2(rect.left() + 3.0, rect.bottom() - 10.0));
+            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        let layout = Layout::left_to_right(Align::Center);
+        let mut row = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(Vec2::new(14.0, 6.0))).layout(layout));
+        row.spacing_mut().item_spacing.x = 12.0;
+        self.leading(&mut row, p, entry, thumbnails);
+        row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if index < QUICK_KEYS.len() {
+                keycap(ui, p, &format!("Alt {}", index + 1));
+            }
+            if selected || pointer_inside {
+                let more = ui.add(icon_button(Icon::More, 14.0, p.text)).on_hover_text("More");
+                Popup::menu(&more).show(|ui| entry_menu(ui, entry, actions, &mut self.renaming));
+                let (icon, color, tip) = if entry.pinned {
+                    (Icon::Pinned, p.accent, "Unpin (Ctrl+P)")
+                } else {
+                    (Icon::Pin, p.text, "Pin (Ctrl+P)")
+                };
+                if ui.add(icon_button(icon, 14.0, color)).on_hover_text(tip).clicked() {
+                    actions.push(PanelAction::TogglePin(entry.id));
+                }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let pin_space = if entry.pinned && !(selected || pointer_inside) { 22.0 } else { 0.0 };
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - pin_space).max(0.0));
+                    ui.add(egui::Label::new(title(entry)).truncate().selectable(false));
+                });
+                if pin_space > 0.0 {
+                    ui.label(Icon::Pinned.text(13.0).color(p.accent));
+                }
+            });
+        });
+        response.on_hover_text_at_pointer(details(entry)).context_menu(|ui| entry_menu(ui, entry, actions, &mut self.renaming));
     }
 
-    fn card_body(&mut self, ui: &mut Ui, p: Palette, entry: &Entry, thumbnails: ThumbnailSource<'_>) {
-        match (entry.kind, entry.image, entry.color()) {
-            (EntryKind::Image, Some(image), _) => {
+    /// The icon, colour swatch or thumbnail at the start of a row.
+    fn leading(&mut self, ui: &mut Ui, p: Palette, entry: &Entry, thumbnails: ThumbnailSource<'_>) {
+        match (entry.kind, entry.color()) {
+            (EntryKind::Image, _) => {
                 let texture = self
                     .thumbnails
                     .entry(entry.id)
                     .or_insert_with(|| load_thumbnail(ui.ctx(), entry.id, thumbnails))
                     .clone();
-                if let Some(texture) = texture {
-                    let size = fit(texture.size_vec2(), THUMBNAIL_MAX.min(Vec2::new(ui.available_width(), f32::INFINITY)));
-                    ui.add(
+                let (rect, _) = ui.allocate_exact_size(THUMBNAIL_MAX, Sense::hover());
+                match texture {
+                    Some(texture) => {
+                        let size = fit(texture.size_vec2(), THUMBNAIL_MAX);
+                        let image_rect = Rect::from_center_size(rect.center(), size);
                         egui::Image::from_texture(SizedTexture::new(texture.id(), size))
-                            .corner_radius(CornerRadius::same(4)),
-                    );
+                            .corner_radius(CornerRadius::same(6))
+                            .paint_at(ui, image_rect);
+                    }
+                    None => {
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), p.row_hover);
+                    }
                 }
-                let detail = format!("{} × {} · {}", image.width, image.height, human_bytes(image.bytes));
-                ui.label(RichText::new(detail).color(p.text_secondary).size(12.0));
             }
-            (EntryKind::Color, _, Some(color)) => {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                    let fill = Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a);
-                    ui.painter().rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, p.card_border), StrokeKind::Inside);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(entry.text.trim()).size(15.0).strong());
-                        let detail = format!("{} · {}", color.to_rgb_string(), color.to_hsl_string());
-                        ui.label(RichText::new(detail).color(p.text_secondary).size(12.0));
-                    });
-                });
+            (EntryKind::Color, Some(color)) => {
+                let (slot, _) = ui.allocate_exact_size(Vec2::splat(LEADING_WIDTH), Sense::hover());
+                let fill = Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a);
+                let swatch = Rect::from_center_size(slot.center(), Vec2::splat(28.0));
+                ui.painter().rect(swatch, CornerRadius::same(7), fill, Stroke::new(1.0, p.window_border), StrokeKind::Inside);
             }
             _ => {
-                let mut job = LayoutJob::single_section(
-                    text_preview(&entry.text),
-                    TextFormat::simple(FontId::proportional(14.0), p.text),
-                );
-                job.wrap.max_width = ui.available_width();
-                job.wrap.max_rows = TEXT_PREVIEW_ROWS;
-                job.wrap.overflow_character = Some('…');
-                ui.add(egui::Label::new(job).selectable(false));
+                let icon = match (&entry.label, text_flavor(&entry.text)) {
+                    (Some(_), _) => Icon::Tag,
+                    (None, TextFlavor::Link) => Icon::Link,
+                    (None, TextFlavor::Code) => Icon::Code,
+                    (None, TextFlavor::Plain) => Icon::Text,
+                };
+                ui.add_sized([LEADING_WIDTH, LEADING_WIDTH], egui::Label::new(icon.text(18.0).color(p.text_secondary)));
             }
         }
     }
+}
 
-    fn footer(&mut self, ui: &mut Ui, actions: &mut Vec<PanelAction>) {
-        let p = palette(ui);
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let open = self.shortcut.as_deref().map(|s| format!("{s} open · ")).unwrap_or_default();
-            let hint = format!("{open}Enter paste · Alt+1–9 · F2 label · Ctrl+P pin");
-            ui.add(egui::Label::new(RichText::new(hint).color(p.text_secondary).size(11.5)).truncate());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let clear = Button::new(RichText::new("Clear all").size(12.0)).min_size(Vec2::new(0.0, 22.0));
-                if ui.add(clear).on_hover_text("Remove everything except pinned items").clicked() {
-                    actions.push(PanelAction::ClearUnpinned);
-                }
-            });
-        });
+/// The row's main text: the label if there is one, else the content.
+fn title(entry: &Entry) -> RichText {
+    if let Some(label) = &entry.label {
+        return RichText::new(label).size(15.0);
+    }
+    match (entry.kind, entry.image) {
+        (EntryKind::Image, Some(image)) => RichText::new(format!("{} × {}", image.width, image.height)).size(15.0),
+        (EntryKind::Color, _) => RichText::new(entry.text.trim()).size(15.0),
+        _ => {
+            let line = entry.preview_line(240);
+            match text_flavor(&entry.text) {
+                TextFlavor::Code => RichText::new(line).monospace().size(14.0),
+                _ => RichText::new(line).size(15.0),
+            }
+        }
     }
 }
 
-fn header(ui: &mut Ui, p: Palette, paused: bool, actions: &mut Vec<PanelAction>) {
-    let (rect, drag) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click_and_drag());
-    if drag.drag_started() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+/// What the row tooltip shows: everything the compact row leaves out.
+fn details(entry: &Entry) -> String {
+    let mut lines = Vec::new();
+    if entry.label.is_some() || entry.kind == EntryKind::Text {
+        let preview: String = entry.text.lines().take(8).collect::<Vec<_>>().join("\n").chars().take(400).collect();
+        if !preview.trim().is_empty() {
+            lines.push(preview);
+        }
     }
-    let mut header = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-    header.label(Icon::Clipboard.text(&header, 16.0).color(p.accent));
-    header.label(RichText::new("Clipboard").size(18.0).strong());
-    header.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        if ui.add(icon_button(ui, Icon::Close, 12.0, p.text)).on_hover_text("Hide (Esc)").clicked() {
-            actions.push(PanelAction::Hide);
-        }
-        let (icon, tip, color) = if paused {
-            (Icon::Play, "Capture is paused. Click to resume.", p.accent)
-        } else {
-            (Icon::Pause, "Pause capture", p.text)
-        };
-        if ui.add(icon_button(ui, icon, 13.0, color)).on_hover_text(tip).clicked() {
-            actions.push(PanelAction::SetPaused(!paused));
-        }
-        if paused {
-            ui.label(RichText::new("Paused").color(p.accent).size(12.0));
-        }
-    });
-}
-
-fn icon_button(ui: &Ui, icon: Icon, size: f32, color: Color32) -> Button<'static> {
-    Button::new(icon.text(ui, size).color(color)).frame_when_inactive(false).min_size(Vec2::splat(30.0))
-}
-
-fn number_badge(ui: &mut Ui, p: Palette, index: usize) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-    if index >= QUICK_KEYS.len() {
-        return;
+    if let Some(color) = entry.color() {
+        lines.push(format!("{} · {} · {}", color.to_hex(), color.to_rgb_string(), color.to_hsl_string()));
     }
-    ui.painter().rect_filled(rect, CornerRadius::same(4), p.chip);
-    let text = (index + 1).to_string();
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(11.0), p.text_secondary);
+    if let Some(image) = entry.image {
+        lines.push(format!("{} × {} PNG · {}", image.width, image.height, human_bytes(image.bytes)));
+    }
+    if entry.kind == EntryKind::Text {
+        lines.push(format!("{} characters", entry.text.chars().count()));
+    }
+    lines.join("\n")
 }
 
-fn label_chip(ui: &mut Ui, p: Palette, label: &str) {
+fn icon_button(icon: Icon, size: f32, color: Color32) -> Button<'static> {
+    Button::new(icon.text(size).color(color)).frame_when_inactive(false).min_size(Vec2::splat(28.0))
+}
+
+fn keycap(ui: &mut Ui, p: Palette, text: &str) {
     Frame::new()
-        .fill(p.accent.gamma_multiply(0.18))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 1))
+        .stroke(Stroke::new(1.0, p.keycap_border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(label).color(p.accent).size(12.0).strong()).truncate());
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.text)).selectable(false));
         });
 }
 
-/// The "more" menu at the card's top right and the pin at its bottom right,
-/// as on the Windows clipboard panel.
-fn card_buttons(
-    ui: &mut Ui,
-    p: Palette,
-    card: Rect,
-    entry: &Entry,
-    actions: &mut Vec<PanelAction>,
-    renaming: &mut Option<(i64, String)>,
-) {
-    let size = Vec2::splat(28.0);
-    let more_rect = Rect::from_min_size(card.right_top() + Vec2::new(-size.x - 6.0, 6.0), size);
-    let more = ui.put(more_rect, icon_button(ui, Icon::More, 13.0, p.text)).on_hover_text("More");
-    Popup::menu(&more).show(|ui| entry_menu(ui, entry, actions, renaming));
+fn pill(ui: &mut Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(color).size(12.0));
+        });
+}
 
-    let pin_rect = Rect::from_min_size(card.right_bottom() + Vec2::new(-size.x - 6.0, -size.y - 6.0), size);
-    let (icon, color, tip) = if entry.pinned {
-        (Icon::Pinned, p.accent, "Unpin (Ctrl+P)")
-    } else {
-        (Icon::Pin, p.text_secondary, "Pin (Ctrl+P)")
-    };
-    if ui.put(pin_rect, icon_button(ui, icon, 13.0, color)).on_hover_text(tip).clicked() {
-        actions.push(PanelAction::TogglePin(entry.id));
+fn divider(ui: &mut Ui, p: Palette) {
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.divider));
+    ui.add_space(4.0);
+}
+
+fn window_menu(ui: &mut Ui, paused: bool, actions: &mut Vec<PanelAction>) {
+    ui.set_min_width(190.0);
+    let pause = if paused { "Resume capture" } else { "Pause capture" };
+    if ui.button(pause).clicked() {
+        actions.push(PanelAction::SetPaused(!paused));
+    }
+    if ui.button("Clear unpinned items").clicked() {
+        actions.push(PanelAction::ClearUnpinned);
+    }
+    ui.separator();
+    if ui.add(Button::new("Hide").shortcut_text("Esc")).clicked() {
+        actions.push(PanelAction::Hide);
+    }
+    if ui.button("Quit ClipCraft").clicked() {
+        actions.push(PanelAction::Quit);
     }
 }
 
 fn entry_menu(ui: &mut Ui, entry: &Entry, actions: &mut Vec<PanelAction>, renaming: &mut Option<(i64, String)>) {
-    ui.set_min_width(150.0);
-    if ui.button("Paste").clicked() {
+    ui.set_min_width(170.0);
+    if ui.add(Button::new("Paste").shortcut_text("Enter")).clicked() {
         actions.push(PanelAction::Paste(entry.id));
     }
-    if ui.button(if entry.pinned { "Unpin" } else { "Pin" }).clicked() {
+    let pin = if entry.pinned { "Unpin" } else { "Pin" };
+    if ui.add(Button::new(pin).shortcut_text("Ctrl+P")).clicked() {
         actions.push(PanelAction::TogglePin(entry.id));
     }
-    if ui.button("Edit label").clicked() {
+    if ui.add(Button::new("Edit label").shortcut_text("F2")).clicked() {
         *renaming = Some((entry.id, entry.label.clone().unwrap_or_default()));
     }
     ui.separator();
-    if ui.button("Delete").clicked() {
+    if ui.add(Button::new("Delete").shortcut_text("Ctrl+Del")).clicked() {
         actions.push(PanelAction::Delete(entry.id));
     }
 }
 
-fn empty_state(ui: &mut Ui, p: Palette, query: &str) {
+fn footer(ui: &mut Ui, p: Palette, rect: Rect) {
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.divider));
+    let inner = rect.shrink2(Vec2::new(WINDOW_PADDING + 2.0, 0.0));
+    let mut footer = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    footer.spacing_mut().item_spacing.x = 6.0;
+    let hint = |ui: &mut Ui, text: &str| {
+        ui.add_space(2.0);
+        ui.label(RichText::new(text).color(p.text_secondary).size(13.0));
+    };
+    keycap(&mut footer, p, "↑");
+    keycap(&mut footer, p, "↓");
+    hint(&mut footer, "Navigate");
+    footer.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        hint(ui, "Close");
+        keycap(ui, p, "Esc");
+        ui.add_space(16.0);
+        hint(ui, "Paste");
+        keycap(ui, p, "Enter");
+    });
+}
+
+fn empty_state(ui: &mut Ui, p: Palette, query: &str, shortcut: Option<&str>) {
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
-        ui.label(Icon::Clipboard.text(ui, 36.0).color(p.text_secondary));
+        ui.label(Icon::Clipboard.text(34.0).color(p.text_secondary));
         ui.add_space(4.0);
         if query.trim().is_empty() {
             ui.label(RichText::new("Nothing here yet").size(16.0).strong());
             ui.label(RichText::new("Copy text, a colour or an image and it shows up here.").color(p.text_secondary));
+            if let Some(shortcut) = shortcut {
+                ui.label(RichText::new(format!("Press {shortcut} anywhere to open ClipCraft.")).color(p.text_secondary));
+            }
         } else {
             ui.label(RichText::new("No matches").size(16.0).strong());
             ui.label(RichText::new(format!("Nothing in this tab contains “{}”.", query.trim())).color(p.text_secondary));
@@ -520,8 +594,10 @@ fn resize_grip(ui: &mut Ui, window: Rect, p: Palette) {
     if response.drag_started() {
         ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
     }
-    for (dx, dy) in [(5.0, 9.0), (9.0, 9.0), (9.0, 5.0)] {
-        ui.painter().circle_filled(window.right_bottom() - Vec2::new(dx, dy), 1.0, p.text_secondary);
+    if response.hovered() {
+        for (dx, dy) in [(6.0, 10.0), (10.0, 10.0), (10.0, 6.0)] {
+            ui.painter().circle_filled(window.right_bottom() - Vec2::new(dx, dy), 1.0, p.text_secondary);
+        }
     }
 }
 
@@ -538,13 +614,6 @@ fn load_thumbnail(ctx: &egui::Context, id: i64, thumbnails: ThumbnailSource<'_>)
     Some(ctx.load_texture(format!("clipcraft-thumb-{id}"), image, TextureOptions::LINEAR))
 }
 
-/// The start of a text entry: blank lines dropped, indentation kept short,
-/// at most a few hundred characters for the layout to wrap.
-fn text_preview(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).take(TEXT_PREVIEW_ROWS + 1).collect();
-    lines.join("\n").chars().take(400).collect()
-}
-
 fn human_bytes(bytes: u64) -> String {
     match bytes {
         b if b >= 1024 * 1024 => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
@@ -555,12 +624,34 @@ fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_bytes, text_preview};
+    use clipcraft_core::{Captured, Entry, EntryKind, ImageMeta};
+
+    use super::{details, human_bytes};
+
+    fn entry(text: &str) -> Entry {
+        Entry {
+            id: 1,
+            kind: Captured::Text(text.to_owned()).kind(),
+            text: text.to_owned(),
+            label: None,
+            pinned: false,
+            created_at: 0,
+            used_at: 0,
+            image: None,
+        }
+    }
 
     #[test]
-    fn preview_drops_blank_lines_and_caps_length() {
-        assert_eq!(text_preview("\n\nfirst  \n\n  second\nthird\nfourth\nfifth"), "first\n  second\nthird\nfourth");
-        assert_eq!(text_preview(&"x".repeat(1000)).len(), 400);
+    fn details_cover_what_the_row_hides() {
+        assert_eq!(details(&entry("#FF6842")), "#FF6842 · RGB(255, 104, 66) · HSL(12, 100%, 63%)");
+        assert_eq!(details(&entry("hello")), "hello\n5 characters");
+        let mut labelled = entry("me@work.example");
+        labelled.label = Some("Work email".into());
+        assert!(details(&labelled).starts_with("me@work.example"));
+        let mut image = entry("");
+        image.kind = EntryKind::Image;
+        image.image = Some(ImageMeta { width: 1920, height: 1080, bytes: 24 * 1024 });
+        assert_eq!(details(&image), "1920 × 1080 PNG · 24 KB");
     }
 
     #[test]

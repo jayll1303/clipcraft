@@ -71,7 +71,7 @@ fn main() -> eframe::Result {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("ClipCraft")
-        .with_inner_size([400.0, 620.0])
+        .with_inner_size([440.0, 600.0])
         .with_min_inner_size([340.0, 420.0])
         .with_decorations(false)
         .with_transparent(true)
@@ -263,7 +263,7 @@ impl ClipCraft {
         if let Some((x, y)) = cursor_position() {
             let (scale, window, screen) = ctx.input(|i| {
                 let viewport = i.viewport();
-                let window = viewport.outer_rect.map_or(egui::vec2(400.0, 620.0), |r| r.size());
+                let window = viewport.outer_rect.map_or(egui::vec2(440.0, 600.0), |r| r.size());
                 (viewport.native_pixels_per_point.unwrap_or(1.0), window, viewport.monitor_size)
             });
             let pointer = egui::pos2(x as f32 / scale, y as f32 / scale);
@@ -324,6 +324,10 @@ impl ClipCraft {
             }
             PanelAction::Hide => {
                 self.hide(ctx);
+                Ok(())
+            }
+            PanelAction::Quit => {
+                self.handle_event(ctx, AppEvent::Quit);
                 Ok(())
             }
         };
