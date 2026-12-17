@@ -408,7 +408,10 @@ impl HistoryPanel {
                 let (rect, _) = ui.allocate_exact_size(THUMBNAIL_MAX, Sense::hover());
                 match texture {
                     Some(texture) => {
-                        let size = fit(texture.size_vec2(), THUMBNAIL_MAX);
+                        // Small images keep their own size instead of the
+                        // enlarged thumbnail's.
+                        let natural = entry.image.map_or(texture.size_vec2(), |i| Vec2::new(i.width as f32, i.height as f32));
+                        let size = fit(natural, THUMBNAIL_MAX);
                         let image_rect = Rect::from_center_size(rect.center(), size);
                         egui::Image::from_texture(SizedTexture::new(texture.id(), size))
                             .corner_radius(CornerRadius::same(6))
@@ -482,23 +485,21 @@ fn icon_button(icon: Icon, size: f32, color: Color32) -> Button<'static> {
 }
 
 fn keycap(ui: &mut Ui, p: Palette, text: &str) {
-    Frame::new()
-        .stroke(Stroke::new(1.0, p.keycap_border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.text)).selectable(false));
-        });
+    chip(ui, text, 12.5, p.text, Color32::TRANSPARENT, Stroke::new(1.0, p.keycap_border), 5);
 }
 
 fn pill(ui: &mut Ui, text: &str, color: Color32) {
-    Frame::new()
-        .fill(color.gamma_multiply(0.18))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).size(12.0));
-        });
+    chip(ui, text, 12.0, color, color.gamma_multiply(0.18), Stroke::NONE, 10);
+}
+
+/// A text chip sized to its text. Painted by hand because a `Frame` in a
+/// row layout grows to the row's full height.
+fn chip(ui: &mut Ui, text: &str, size: f32, color: Color32, fill: Color32, stroke: Stroke, radius: u8) {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
+    let padding = Vec2::new(7.0, 3.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + padding * 2.0, Sense::hover());
+    ui.painter().rect(rect, CornerRadius::same(radius), fill, stroke, StrokeKind::Inside);
+    ui.painter().galley(rect.min + padding, galley, color);
 }
 
 fn divider(ui: &mut Ui, p: Palette) {
