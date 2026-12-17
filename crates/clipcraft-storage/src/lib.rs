@@ -10,7 +10,7 @@ use image::{ImageFormat, RgbaImage as Buffer};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Longest side of a stored thumbnail, in pixels.
-pub const THUMBNAIL_SIZE: u32 = 192;
+pub const THUMBNAIL_SIZE: u32 = 400;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -121,6 +121,12 @@ impl Store {
             (Some(EntryKind::Text | EntryKind::Color), _) => Ok(Some(Captured::Text(text))),
             _ => Ok(None),
         }
+    }
+
+    /// The full PNG of an image entry.
+    pub fn image_png(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        let png = self.db.query_row("SELECT png FROM entries WHERE id = ?1", [id], |row| row.get(0)).optional()?;
+        Ok(png.flatten())
     }
 
     /// The PNG thumbnail of an image entry.
@@ -257,15 +263,17 @@ mod tests {
     #[test]
     fn images_round_trip_with_thumbnail() {
         let store = Store::open_in_memory().unwrap();
-        let original = checker(300, 150);
+        let original = checker(800, 400);
         let id = store.record(&Captured::Image(original.clone()), 1).unwrap();
         let entry = &store.list().unwrap()[0];
         let meta = entry.image.unwrap();
-        assert_eq!((meta.width, meta.height), (300, 150));
+        assert_eq!((meta.width, meta.height), (800, 400));
         assert!(meta.bytes > 0);
         assert_eq!(store.content(id).unwrap(), Some(Captured::Image(original)));
         let thumb = image::load_from_memory(&store.thumbnail(id).unwrap().unwrap()).unwrap();
-        assert_eq!((thumb.width(), thumb.height()), (192, 96));
+        assert_eq!((thumb.width(), thumb.height()), (400, 200));
+        let full = image::load_from_memory(&store.image_png(id).unwrap().unwrap()).unwrap();
+        assert_eq!((full.width(), full.height()), (800, 400));
     }
 
     #[test]

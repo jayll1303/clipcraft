@@ -15,14 +15,21 @@ cargo run -p clipcraft -- --hidden  # starts in the tray
 |---|---|
 | Ctrl+Alt+V | Show or hide the window (set `CLIPCRAFT_HOTKEY`, e.g. `ctrl+shift+KeyV`) |
 | Type | Search text and labels |
-| ↑ ↓, Enter | Select, paste |
-| Alt+1–9 | Paste that row |
+| ↑ ↓ (← → in card themes), Enter | Select, paste |
+| Alt+1–9 | Paste that entry |
 | Ctrl+P / F2 / Ctrl+Del | Pin / label / delete |
-| Ctrl+Tab | Next tab (All, Pinned, Images, Colors, Text) |
+| Ctrl+Tab | Switch between All and Pinned |
 | Esc | Clear search, then hide |
 
-The window opens next to the pointer, follows the system light or dark theme,
-moves by its header and resizes from the bottom-right corner. Closing it hides
+The window opens next to the pointer, moves by any empty part and resizes from
+the bottom-right corner.
+
+Nine themes change both the look and the layout: Command (default), Compact,
+Liquid Glass, OLED and Terminal are lists; Studio adds a large preview with a
+Paste button; Neo-brutalism and Paper show two columns of cards; Shelf shows a
+row of tall cards. Pick one from the tray menu, the window's ⋯ menu or a
+right-click on an empty part of the window. The choice is kept in a `theme`
+file next to the history. Closing it hides
 it; quit from the tray menu. Launching ClipCraft again shows the running window
 instead of starting a second copy.
 

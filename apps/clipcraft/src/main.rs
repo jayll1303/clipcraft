@@ -3,7 +3,8 @@
 //!
 //! Options: `--hidden` starts in the tray. `CLIPCRAFT_HOTKEY` overrides the
 //! global shortcut (default `ctrl+alt+KeyV`), `CLIPCRAFT_DATA_DIR` the folder
-//! of the history database.
+//! of the history database. The chosen theme is kept in a `theme` file next
+//! to the history.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -20,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clipcraft_core::{Captured, Entry, Retention};
 use clipcraft_platform::{SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
-use clipcraft_ui::{HistoryPanel, PanelAction};
+use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
 use eframe::egui::{self, ViewportCommand};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -35,6 +36,7 @@ pub enum AppEvent {
     ToggleWindow,
     ShowWindow,
     TogglePause,
+    SetTheme(ThemeId),
     Quit,
 }
 
@@ -55,7 +57,7 @@ impl EventSender {
 
 fn main() -> eframe::Result {
     let start_hidden = std::env::args().any(|arg| arg == "--hidden");
-    let (store, primary) = match open_store() {
+    let (store, primary, dir) = match open_store() {
         Ok(Some(opened)) => opened,
         // Another ClipCraft owns this history and has been asked to show itself.
         Ok(None) => return Ok(()),
@@ -69,10 +71,12 @@ fn main() -> eframe::Result {
     let hotkey_text = std::env::var("CLIPCRAFT_HOTKEY").unwrap_or_else(|_| DEFAULT_HOTKEY.to_owned());
     let hotkey_result = register_hotkey(hotkeys.as_ref(), &hotkey_text);
 
+    let theme = load_theme(&dir);
+    let (size, min_size) = theme.window_size();
     let viewport = egui::ViewportBuilder::default()
         .with_title("ClipCraft")
-        .with_inner_size([440.0, 600.0])
-        .with_min_inner_size([340.0, 420.0])
+        .with_inner_size(size)
+        .with_min_inner_size(min_size)
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(true)
@@ -109,10 +113,21 @@ fn main() -> eframe::Result {
             let clipboard = SystemClipboard::new();
             let on_capture = events.clone();
             clipboard.watch(move |captured| on_capture.send(AppEvent::Captured(captured)));
-            let tray = tray::Tray::create(&events).map_err(|e| eprintln!("ClipCraft tray: {e}")).ok();
+            let tray = tray::Tray::create(&events, theme).map_err(|e| eprintln!("ClipCraft tray: {e}")).ok();
             let shortcut = hotkey_status.is_none().then_some(shortcut);
-            let parts = Parts { store, clipboard, events: receiver, tray, hotkeys, hotkey_status, shortcut, instance };
-            Ok(Box::new(ClipCraft::new(parts, !start_hidden)))
+            let parts = Parts {
+                store,
+                clipboard,
+                events: receiver,
+                tray,
+                hotkeys,
+                hotkey_status,
+                shortcut,
+                instance,
+                dir,
+                theme,
+            };
+            Ok(Box::new(ClipCraft::new(&cc.egui_ctx, parts, !start_hidden)))
         }),
     )
 }
@@ -125,13 +140,24 @@ fn data_dir() -> Option<PathBuf> {
 }
 
 /// Opens the history unless another ClipCraft already owns it (`Ok(None)`).
-fn open_store() -> Result<Option<(Store, instance::Primary)>, String> {
+fn open_store() -> Result<Option<(Store, instance::Primary, PathBuf)>, String> {
     let dir = data_dir().ok_or("no data folder for this user")?;
     let in_dir = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(&dir).map_err(|e| in_dir(&e))?;
     let Some(primary) = instance::claim(&dir).map_err(|e| in_dir(&e))? else { return Ok(None) };
     let store = Store::open(&dir.join("history.sqlite3")).map_err(|e| e.to_string())?;
-    Ok(Some((store, primary)))
+    Ok(Some((store, primary, dir)))
+}
+
+const THEME_FILE: &str = "theme";
+
+/// The theme saved last time, or the default one.
+fn load_theme(dir: &std::path::Path) -> ThemeId {
+    std::fs::read_to_string(dir.join(THEME_FILE)).ok().and_then(|slug| ThemeId::from_slug(&slug)).unwrap_or_default()
+}
+
+fn save_theme(dir: &std::path::Path, theme: ThemeId) -> std::io::Result<()> {
+    std::fs::write(dir.join(THEME_FILE), theme.slug())
 }
 
 /// "ctrl+alt+KeyV" as people write it: "Ctrl+Alt+V".
@@ -185,6 +211,8 @@ struct Parts {
     hotkey_status: Option<String>,
     shortcut: Option<String>,
     instance: instance::PrimaryGuard,
+    dir: PathBuf,
+    theme: ThemeId,
 }
 
 struct ClipCraft {
@@ -197,6 +225,8 @@ struct ClipCraft {
     /// Kept alive so a second launch finds this instance.
     _instance: instance::PrimaryGuard,
     panel: HistoryPanel,
+    /// Folder of the history and the theme file.
+    dir: PathBuf,
     entries: Vec<Entry>,
     retention: Retention,
     visible: bool,
@@ -210,7 +240,7 @@ struct ClipCraft {
 }
 
 impl ClipCraft {
-    fn new(parts: Parts, visible: bool) -> ClipCraft {
+    fn new(ctx: &egui::Context, parts: Parts, visible: bool) -> ClipCraft {
         let mut app = ClipCraft {
             store: parts.store,
             clipboard: parts.clipboard,
@@ -219,6 +249,7 @@ impl ClipCraft {
             _hotkeys: parts.hotkeys,
             _instance: parts.instance,
             panel: HistoryPanel::default(),
+            dir: parts.dir,
             entries: Vec::new(),
             retention: Retention::default(),
             visible,
@@ -226,6 +257,7 @@ impl ClipCraft {
             pending_paste: None,
             quitting: false,
         };
+        app.panel.set_theme(ctx, parts.theme);
         app.panel.set_status(parts.hotkey_status);
         app.panel.set_shortcut(parts.shortcut);
         app.panel.reset_for_show();
@@ -261,9 +293,10 @@ impl ClipCraft {
         self.visible = true;
         self.was_focused = false;
         if let Some((x, y)) = cursor_position() {
+            let preferred = self.panel.theme().window_size().0;
             let (scale, window, screen) = ctx.input(|i| {
                 let viewport = i.viewport();
-                let window = viewport.outer_rect.map_or(egui::vec2(440.0, 600.0), |r| r.size());
+                let window = viewport.outer_rect.map_or(preferred, |r| r.size());
                 (viewport.native_pixels_per_point.unwrap_or(1.0), window, viewport.monitor_size)
             });
             let pointer = egui::pos2(x as f32 / scale, y as f32 / scale);
@@ -277,6 +310,24 @@ impl ClipCraft {
     fn hide(&mut self, ctx: &egui::Context) {
         self.visible = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    /// Switches theme, resizes the window to the theme's layout and
+    /// remembers the choice.
+    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        // Clicking the ticked theme in the tray unticks it; tick it again.
+        if let Some(tray) = &self.tray {
+            tray.set_theme(theme);
+        }
+        if theme == self.panel.theme() {
+            return;
+        }
+        self.panel.set_theme(ctx, theme);
+        let (size, min_size) = theme.window_size();
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        let saved = save_theme(&self.dir, theme);
+        self.report("Could not save the theme", saved);
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -298,6 +349,7 @@ impl ClipCraft {
             AppEvent::ToggleWindow if self.visible => self.hide(ctx),
             AppEvent::ToggleWindow | AppEvent::ShowWindow => self.show(ctx),
             AppEvent::TogglePause => self.set_paused(!self.clipboard.is_paused()),
+            AppEvent::SetTheme(theme) => self.set_theme(ctx, theme),
             AppEvent::Quit => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -320,6 +372,10 @@ impl ClipCraft {
             PanelAction::ClearUnpinned => self.store.clear_unpinned().map(drop),
             PanelAction::SetPaused(paused) => {
                 self.set_paused(paused);
+                Ok(())
+            }
+            PanelAction::SetTheme(theme) => {
+                self.set_theme(ctx, theme);
                 Ok(())
             }
             PanelAction::Hide => {
@@ -391,7 +447,11 @@ impl eframe::App for ClipCraft {
         let ctx = ui.ctx().clone();
         let paused = self.clipboard.is_paused();
         let store = &self.store;
-        let actions = self.panel.show(ui, &self.entries, paused, &mut |id| store.thumbnail(id).ok().flatten());
+        let mut images = |id, detail| match detail {
+            ImageDetail::Thumbnail => store.thumbnail(id).ok().flatten(),
+            ImageDetail::Full => store.image_png(id).ok().flatten(),
+        };
+        let actions = self.panel.show(ui, &self.entries, paused, &mut images);
         for action in actions {
             self.handle_action(&ctx, action);
         }
