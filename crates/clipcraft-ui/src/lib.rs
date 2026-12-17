@@ -413,7 +413,9 @@ impl HistoryPanel {
     /// The ⋯ menu, the theme picker and the "Paused" chip, right to left.
     fn search_buttons(&self, ui: &mut Ui, look: &Look, paused: bool, actions: &mut Vec<PanelAction>) {
         let theme = self.theme;
-        if look.menu_button && look.layout != Layout::Shelf {
+        // Every theme keeps the ⋯ menu, so the theme can always be changed;
+        // Shelf has it beside the search box instead.
+        if look.layout != Layout::Shelf {
             let more = ui.add(icon_button(Icon::More, 16.0, look.text_secondary)).on_hover_text("More");
             Popup::menu(&more).show(|ui| window_menu(ui, theme, paused, actions));
         }
