@@ -1,0 +1,15 @@
+[package]
+name = "clipcraft-ui"
+description = "The keyboard-first egui history panel of ClipCraft."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clipcraft-core.workspace = true
+egui.workspace = true
+image.workspace = true
+
+[lints]
+workspace = true

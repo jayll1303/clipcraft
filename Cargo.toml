@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+clipcraft-core = { path = "crates/clipcraft-core" }
+clipcraft-storage = { path = "crates/clipcraft-storage" }
+clipcraft-platform = { path = "crates/clipcraft-platform" }
+clipcraft-ui = { path = "crates/clipcraft-ui" }
+
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+blake3 = "1.8"
+clipboard-win = "5.5"
+directories = "6"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.37"
+enigo = "0.6"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+thiserror = "2"
+tray-icon = "0.28"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2

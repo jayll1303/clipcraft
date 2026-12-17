@@ -1,0 +1,20 @@
+[package]
+name = "clipcraft-platform"
+description = "System clipboard watching, writing and paste keystrokes for ClipCraft."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arboard.workspace = true
+clipcraft-core.workspace = true
+enigo.workspace = true
+log.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "clipcraft"
+description = "ClipCraft: a clipboard manager for creative work."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clipcraft-core.workspace = true
+clipcraft-platform.workspace = true
+clipcraft-storage.workspace = true
+clipcraft-ui.workspace = true
+directories.workspace = true
+eframe.workspace = true
+global-hotkey.workspace = true
+log.workspace = true
+tray-icon.workspace = true
+
+[lints]
+workspace = true
