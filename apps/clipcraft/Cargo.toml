@@ -11,6 +11,7 @@ clipcraft-core.workspace = true
 clipcraft-platform.workspace = true
 clipcraft-storage.workspace = true
 clipcraft-ui.workspace = true
+clipcraft-win-v.workspace = true
 directories.workspace = true
 eframe.workspace = true
 global-hotkey.workspace = true

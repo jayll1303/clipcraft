@@ -24,6 +24,7 @@ use clipcraft_core::{Captured, Entry, Retention, Settings, Tab};
 use clipcraft_platform::{SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
+use clipcraft_win_v::WinV;
 use eframe::egui::{self, ViewportCommand};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -134,6 +135,8 @@ fn main() -> eframe::Result {
             let hotkey_status = (!problems.is_empty()).then(|| problems.join(" "));
             let clipboard = SystemClipboard::new();
             clipboard.set_include_browser_private(settings.include_browser_private);
+            let on_win_v = events.clone();
+            let win_v = WinV::new(move || on_win_v.send(AppEvent::ToggleWindow(Tab::All)));
             let on_capture = events.clone();
             clipboard.watch(move |captured| on_capture.send(AppEvent::Captured(captured)));
             let tray = tray::Tray::create(&events, theme).map_err(|e| eprintln!("ClipCraft tray: {e}")).ok();
@@ -146,6 +149,7 @@ fn main() -> eframe::Result {
                 hotkeys,
                 hotkey_status,
                 shortcut,
+                win_v,
                 instance,
                 dir,
                 theme,
@@ -252,6 +256,7 @@ struct Parts {
     hotkeys: Option<GlobalHotKeyManager>,
     hotkey_status: Option<String>,
     shortcut: Option<String>,
+    win_v: WinV,
     instance: instance::PrimaryGuard,
     dir: PathBuf,
     theme: ThemeId,
@@ -265,6 +270,10 @@ struct ClipCraft {
     tray: Option<tray::Tray>,
     /// Kept alive so the shortcut stays registered.
     _hotkeys: Option<GlobalHotKeyManager>,
+    /// The registered shortcut that opens the window, for the empty state.
+    shortcut: Option<String>,
+    /// Win+V opening ClipCraft instead of Windows' panel, when turned on.
+    win_v: WinV,
     /// Kept alive so a second launch finds this instance.
     _instance: instance::PrimaryGuard,
     panel: HistoryPanel,
@@ -291,6 +300,8 @@ impl ClipCraft {
             events: parts.events,
             tray: parts.tray,
             _hotkeys: parts.hotkeys,
+            shortcut: parts.shortcut,
+            win_v: parts.win_v,
             _instance: parts.instance,
             panel: HistoryPanel::default(),
             dir: parts.dir,
@@ -305,7 +316,11 @@ impl ClipCraft {
         app.panel.set_settings(parts.settings);
         ctx.set_zoom_factor(zoom_of(&parts.settings));
         app.panel.set_status(parts.hotkey_status);
-        app.panel.set_shortcut(parts.shortcut);
+        if parts.settings.win_v {
+            let taken = app.win_v.set_enabled(true);
+            app.report("Could not take over Win+V", taken);
+        }
+        app.show_shortcut();
         app.panel.reset_for_show(Tab::All);
         app.prune();
         app.reload();
@@ -372,12 +387,27 @@ impl ClipCraft {
         }
     }
 
+    /// Names the shortcut that opens ClipCraft in the empty state.
+    fn show_shortcut(&mut self) {
+        let shortcut = if self.win_v.is_enabled() { Some("Win+V".to_owned()) } else { self.shortcut.clone() };
+        self.panel.set_shortcut(shortcut);
+    }
+
     /// Applies and saves changed settings.
     fn set_settings(&mut self, ctx: &egui::Context, settings: Settings) {
-        let settings = settings.clamped();
+        let mut settings = settings.clamped();
         let old = self.panel.settings();
+        if settings.win_v != old.win_v {
+            let taken = self.win_v.set_enabled(settings.win_v);
+            if self.report("Could not take over Win+V", taken).is_none() {
+                settings.win_v = self.win_v.is_enabled();
+            }
+        }
         self.panel.set_settings(settings);
         self.clipboard.set_include_browser_private(settings.include_browser_private);
+        if settings.win_v != old.win_v {
+            self.show_shortcut();
+        }
         if settings.content_scale != old.content_scale {
             ctx.set_zoom_factor(zoom_of(&settings));
         }

@@ -332,6 +332,7 @@ dependencies = [
  "clipcraft-platform",
  "clipcraft-storage",
  "clipcraft-ui",
+ "clipcraft-win-v",
  "directories",
  "eframe",
  "global-hotkey",
@@ -375,6 +376,13 @@ dependencies = [
  "clipcraft-core",
  "egui",
  "image",
+]
+
+[[package]]
+name = "clipcraft-win-v"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
