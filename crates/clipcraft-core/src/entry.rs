@@ -14,16 +14,20 @@ pub struct RgbaImage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Captured {
     Text(String),
+    /// Formatted text: the HTML fragment and its plain-text version.
+    Rich { text: String, html: String },
     Image(RgbaImage),
 }
 
 impl Captured {
     /// Identifies identical content, so copying it again bumps the existing
     /// entry instead of adding a duplicate.
+    /// Formatted and plain copies of the same text are one entry; the
+    /// latest copy decides whether it keeps its formatting.
     pub fn content_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         match self {
-            Captured::Text(text) => {
+            Captured::Text(text) | Captured::Rich { text, .. } => {
                 hasher.update(b"text\0");
                 hasher.update(text.as_bytes());
             }
@@ -39,9 +43,17 @@ impl Captured {
 
     pub fn kind(&self) -> EntryKind {
         match self {
-            Captured::Text(text) if color::parse(text).is_some() => EntryKind::Color,
-            Captured::Text(_) => EntryKind::Text,
+            Captured::Text(text) | Captured::Rich { text, .. } if color::parse(text).is_some() => EntryKind::Color,
+            Captured::Text(_) | Captured::Rich { .. } => EntryKind::Text,
             Captured::Image(_) => EntryKind::Image,
+        }
+    }
+
+    /// The same content without formatting, for "Paste as text".
+    pub fn into_plain(self) -> Captured {
+        match self {
+            Captured::Rich { text, .. } => Captured::Text(text),
+            other => other,
         }
     }
 }
@@ -96,6 +108,9 @@ pub struct Entry {
     /// Unix seconds when last captured or pasted; the list is newest first.
     pub used_at: i64,
     pub image: Option<ImageMeta>,
+    /// The text was copied with formatting (HTML), so it can also be pasted
+    /// as plain text.
+    pub rich: bool,
 }
 
 impl Entry {
@@ -152,6 +167,7 @@ mod tests {
             created_at: 0,
             used_at: 0,
             image: None,
+            rich: false,
         }
     }
 
@@ -171,6 +187,15 @@ mod tests {
         let wide = RgbaImage { width: 2, height: 1, rgba: vec![0; 8] };
         let tall = RgbaImage { width: 1, height: 2, rgba: vec![0; 8] };
         assert_ne!(Captured::Image(wide).content_hash(), Captured::Image(tall).content_hash());
+        let rich = Captured::Rich { text: "a".into(), html: "<b>a</b>".into() };
+        assert_eq!(rich.content_hash(), a);
+    }
+
+    #[test]
+    fn rich_text_pastes_as_plain_text() {
+        let rich = Captured::Rich { text: "#FF6842".into(), html: "<b>#FF6842</b>".into() };
+        assert_eq!(rich.kind(), EntryKind::Color);
+        assert_eq!(rich.into_plain(), Captured::Text("#FF6842".into()));
     }
 
     #[test]

@@ -10,7 +10,9 @@ mod preview;
 pub mod theme;
 mod widgets;
 
-use clipcraft_core::{Entry, Tab, filter_entries};
+use std::collections::HashSet;
+
+use clipcraft_core::{Entry, MAX_LABEL_CHARS, Settings, Tab, filter_entries};
 use egui::{
     Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -28,15 +30,18 @@ const FOOTER_HEIGHT: f32 = 46.0;
 /// Room for the hard shadow of themes that have one.
 const HARD_SHADOW: f32 = 7.0;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PanelAction {
     Paste(i64),
+    /// Paste formatted text without its formatting.
+    PasteAsText(i64),
     TogglePin(i64),
     SetLabel(i64, String),
     Delete(i64),
     ClearUnpinned,
     SetPaused(bool),
     SetTheme(ThemeId),
+    SetSettings(Settings),
     Hide,
     Quit,
 }
@@ -67,15 +72,21 @@ pub struct HistoryPanel {
     shortcut: Option<String>,
     theme: ThemeId,
     images: Images,
+    settings: Settings,
+    /// Labelled entries showing their original content until the panel is
+    /// shown again.
+    revealed: HashSet<i64>,
 }
 
 /// What the layouts share while drawing one frame.
 pub(crate) struct Shared<'a, 's> {
     pub look: Look,
+    pub settings: Settings,
     pub images: &'a mut Images,
     pub source: ImageSource<'s>,
     pub actions: &'a mut Vec<PanelAction>,
     pub renaming: &'a mut Option<(i64, String)>,
+    pub revealed: &'a mut HashSet<i64>,
     pub selected: usize,
     pub scroll_to_selected: bool,
     /// A click selects (and a double click pastes) instead of pasting.
@@ -103,8 +114,26 @@ impl Shared<'_, '_> {
         if response.hovered() {
             response.ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        let (actions, renaming) = (&mut *self.actions, &mut *self.renaming);
-        response.context_menu(|ui| entry_menu(ui, entry, actions, renaming));
+        let mut menu = self.menu();
+        response.context_menu(|ui| entry_menu(ui, entry, &mut menu));
+    }
+
+    /// What an entry's menu changes.
+    pub fn menu(&mut self) -> EntryMenu<'_> {
+        EntryMenu { actions: self.actions, renaming: self.renaming, revealed: self.revealed }
+    }
+
+    /// Whether the entry's label hides its content.
+    pub fn masked(&self, entry: &Entry) -> bool {
+        entry.label.is_some() && !self.revealed.contains(&entry.id)
+    }
+
+    pub fn title(&self, entry: &Entry, max_chars: usize) -> String {
+        widgets::title(entry, max_chars, self.masked(entry))
+    }
+
+    pub fn details(&self, entry: &Entry) -> String {
+        widgets::details(entry, self.masked(entry))
     }
 
     pub fn thumbnail(&mut self, ui: &Ui, id: i64) -> Option<egui::TextureHandle> {
@@ -114,14 +143,28 @@ impl Shared<'_, '_> {
 }
 
 impl HistoryPanel {
-    /// Prepares the panel for being shown again: search focused, first row
-    /// selected.
-    pub fn reset_for_show(&mut self) {
+    /// Prepares the panel for being shown again on `tab`: search focused,
+    /// first row selected, labels masking their entries again.
+    pub fn reset_for_show(&mut self, tab: Tab) {
         self.query.clear();
+        self.tab = tab;
         self.selected = 0;
         self.renaming = None;
+        self.revealed.clear();
         self.focus_search = true;
         self.scroll_to_selected = true;
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings.clamped();
     }
 
     pub fn set_status(&mut self, status: Option<String>) {
@@ -160,6 +203,7 @@ impl HistoryPanel {
             self.list_keys(ui, look.layout, &visible, selected_id, &mut actions);
         }
 
+        let inner = ui.max_rect();
         let window = self.window(ui, &look, paused, &mut actions);
         let body = window.shrink(look.padding);
         let footer_top = if look.footer { window.bottom() - FOOTER_HEIGHT } else { body.bottom() };
@@ -170,11 +214,15 @@ impl HistoryPanel {
             self.header(ui, &look, paused, &mut actions);
             self.status_bar(ui, &look);
             self.rename_bar(ui, &look);
-            if visible.is_empty() {
+            let viewport = ui.available_rect_before_wrap().height();
+            let fitted = if visible.is_empty() {
                 empty_state(ui, &look, &self.query, self.shortcut.as_deref());
+                let shared = self.shared(look, source, &mut actions);
+                f32::from(shared.settings.min_visible_items) * (list::min_row_height(ui, &shared) + look.row_gap)
             } else {
-                self.body(ui, look, &visible, source, &mut actions);
-            }
+                self.body(ui, look, &visible, source, &mut actions)
+            };
+            self.fit_height(ui, look.layout, inner, viewport, fitted);
         });
         if look.footer {
             footer(ui, &look, Rect::from_min_max(egui::pos2(window.left(), footer_top), window.max));
@@ -195,25 +243,33 @@ impl HistoryPanel {
         if background.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        let theme = self.theme;
-        background.context_menu(|ui| window_menu(ui, theme, paused, actions));
+        let (theme, settings) = (self.theme, self.settings);
+        background.context_menu(|ui| window_menu(ui, theme, settings, paused, actions));
         paint_window(ui, look, window);
         window
     }
 
-    fn body(&mut self, ui: &mut Ui, look: Look, visible: &[&Entry], source: ImageSource<'_>, actions: &mut Vec<PanelAction>) {
-        let mut shared = Shared {
+    fn shared<'a, 's>(&'a mut self, look: Look, source: ImageSource<'s>, actions: &'a mut Vec<PanelAction>) -> Shared<'a, 's> {
+        Shared {
             look,
+            settings: self.settings,
             images: &mut self.images,
             source,
             actions,
             renaming: &mut self.renaming,
+            revealed: &mut self.revealed,
             selected: self.selected,
             scroll_to_selected: self.scroll_to_selected,
             select_on_click: look.layout == Layout::Split,
             clicked: None,
-        };
-        match look.layout {
+        }
+    }
+
+    /// Draws the entries; returns the height the list layouts need to fit
+    /// the first rows (0 for the card layouts).
+    fn body(&mut self, ui: &mut Ui, look: Look, visible: &[&Entry], source: ImageSource<'_>, actions: &mut Vec<PanelAction>) -> f32 {
+        let mut shared = self.shared(look, source, actions);
+        let fitted = match look.layout {
             Layout::List => list::show(ui, &mut shared, visible),
             Layout::Split => {
                 let full = ui.available_rect_before_wrap();
@@ -221,17 +277,43 @@ impl HistoryPanel {
                 let left = Rect::from_min_size(full.min, Vec2::new(left_width, full.height()));
                 let right = Rect::from_min_max(egui::pos2(left.right() + 18.0, full.top() + 4.0), full.max);
                 ui.painter().vline(left.right() + 9.0, full.y_range(), Stroke::new(1.0, look.divider));
-                ui.scope_builder(UiBuilder::new().max_rect(left), |ui| list::show(ui, &mut shared, visible));
+                let fitted = ui.scope_builder(UiBuilder::new().max_rect(left), |ui| list::show(ui, &mut shared, visible)).inner;
                 let entry = visible.get(shared.clicked.unwrap_or(shared.selected)).copied();
                 ui.scope_builder(UiBuilder::new().max_rect(right), |ui| preview::show(ui, &mut shared, entry));
+                fitted
             }
-            Layout::Grid => cards::grid(ui, &mut shared, visible),
-            Layout::Shelf => cards::shelf(ui, &mut shared, visible),
-        }
+            Layout::Grid => {
+                cards::grid(ui, &mut shared, visible);
+                0.0
+            }
+            Layout::Shelf => {
+                cards::shelf(ui, &mut shared, visible);
+                0.0
+            }
+        };
         if let Some(index) = shared.clicked {
             self.selected = index;
         }
         self.scroll_to_selected = false;
+        fitted
+    }
+
+    /// With "Maximum visible items" set, resizes the window so the list
+    /// shows the first rows without scrolling, within the screen. Card
+    /// layouts keep the size the user gives them.
+    fn fit_height(&self, ui: &Ui, layout: Layout, inner: Rect, viewport: f32, fitted: f32) {
+        if self.settings.max_visible_items == 0 || !matches!(layout, Layout::List | Layout::Split) {
+            return;
+        }
+        let min = self.theme.window_size().1.y;
+        let (top, monitor) = ui.ctx().input(|i| {
+            let viewport = i.viewport();
+            (viewport.outer_rect.map_or(0.0, |r| r.top()), viewport.monitor_size.map(|m| m.y))
+        });
+        let wanted = fit_window_height(inner.height(), viewport, fitted, (min, monitor.map(|m| m - top.max(0.0) - 12.0)));
+        if (wanted - inner.height()).abs() > 1.0 {
+            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(inner.width(), wanted)));
+        }
     }
 
     fn list_keys(
@@ -242,6 +324,7 @@ impl HistoryPanel {
         selected: Option<i64>,
         actions: &mut Vec<PanelAction>,
     ) {
+        let quick_paste = self.settings.quick_paste;
         let steps = self.step_keys(ui, layout);
         if steps != 0 {
             let last = visible.len().saturating_sub(1) as isize;
@@ -260,8 +343,12 @@ impl HistoryPanel {
                     self.query.clear();
                 }
             }
+            if input.consume_key(Modifiers::COMMAND, Key::F) {
+                self.focus_search = true;
+            }
             for (index, key) in QUICK_KEYS.iter().enumerate() {
-                if input.consume_key(Modifiers::ALT, *key)
+                if quick_paste
+                    && input.consume_key(Modifiers::ALT, *key)
                     && let Some(entry) = visible.get(index)
                 {
                     actions.push(PanelAction::Paste(entry.id));
@@ -270,6 +357,9 @@ impl HistoryPanel {
         });
         let Some(id) = selected else { return };
         ui.input_mut(|input| {
+            if input.consume_key(Modifiers::SHIFT, Key::Enter) {
+                actions.push(PanelAction::PasteAsText(id));
+            }
             if input.consume_key(Modifiers::NONE, Key::Enter) {
                 actions.push(PanelAction::Paste(id));
             }
@@ -331,8 +421,8 @@ impl HistoryPanel {
                 self.tabs_row(ui, look);
                 ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
                     let more = ui.add(icon_button(Icon::More, 16.0, look.text)).on_hover_text("More");
-                    let theme = self.theme;
-                    Popup::menu(&more).show(|ui| window_menu(ui, theme, paused, actions));
+                    let (theme, settings) = (self.theme, self.settings);
+                    Popup::menu(&more).show(|ui| window_menu(ui, theme, settings, paused, actions));
                     let width = (ui.available_width() * 0.62).clamp(200.0, 520.0);
                     let row = EguiLayout::left_to_right(Align::Center);
                     ui.allocate_ui_with_layout(Vec2::new(width, 44.0), row, |ui| self.search(ui, look, paused, actions));
@@ -412,12 +502,12 @@ impl HistoryPanel {
 
     /// The ⋯ menu, the theme picker and the "Paused" chip, right to left.
     fn search_buttons(&self, ui: &mut Ui, look: &Look, paused: bool, actions: &mut Vec<PanelAction>) {
-        let theme = self.theme;
+        let (theme, settings) = (self.theme, self.settings);
         // Every theme keeps the ⋯ menu, so the theme can always be changed;
         // Shelf has it beside the search box instead.
         if look.layout != Layout::Shelf {
             let more = ui.add(icon_button(Icon::More, 16.0, look.text_secondary)).on_hover_text("More");
-            Popup::menu(&more).show(|ui| window_menu(ui, theme, paused, actions));
+            Popup::menu(&more).show(|ui| window_menu(ui, theme, settings, paused, actions));
         }
         if look.theme_button {
             let palette = ui.add(icon_button(Icon::Palette, 18.0, look.text_secondary)).on_hover_text("Theme");
@@ -481,6 +571,7 @@ impl HistoryPanel {
             ui.horizontal(|ui| {
                 ui.label(Icon::Tag.text(14.0).color(look.accent));
                 let edit = egui::TextEdit::singleline(label)
+                    .char_limit(MAX_LABEL_CHARS)
                     .hint_text(RichText::new("Label · Enter to save · Esc to cancel").color(look.text_secondary))
                     .frame(Frame::NONE)
                     .text_color(look.text)
@@ -612,7 +703,7 @@ fn theme_menu(ui: &mut Ui, current: ThemeId, actions: &mut Vec<PanelAction>) {
     }
 }
 
-fn window_menu(ui: &mut Ui, theme: ThemeId, paused: bool, actions: &mut Vec<PanelAction>) {
+fn window_menu(ui: &mut Ui, theme: ThemeId, settings: Settings, paused: bool, actions: &mut Vec<PanelAction>) {
     ui.set_min_width(190.0);
     let pause = if paused { "Resume capture" } else { "Pause capture" };
     if ui.button(pause).clicked() {
@@ -622,6 +713,7 @@ fn window_menu(ui: &mut Ui, theme: ThemeId, paused: bool, actions: &mut Vec<Pane
         actions.push(PanelAction::ClearUnpinned);
     }
     ui.menu_button("Theme", |ui| theme_menu(ui, theme, actions));
+    ui.menu_button("Settings", |ui| settings_menu(ui, settings, actions));
     ui.separator();
     if ui.add(Button::new("Hide").shortcut_text("Esc")).clicked() {
         actions.push(PanelAction::Hide);
@@ -631,23 +723,86 @@ fn window_menu(ui: &mut Ui, theme: ThemeId, paused: bool, actions: &mut Vec<Pane
     }
 }
 
-pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, actions: &mut Vec<PanelAction>, renaming: &mut Option<(i64, String)>) {
+/// The settings the Win+V Panel Tweaks mod offers, as far as they apply to
+/// ClipCraft's own window. Every change is saved at once.
+fn settings_menu(ui: &mut Ui, settings: Settings, actions: &mut Vec<PanelAction>) {
+    ui.set_min_width(300.0);
+    let mut next = settings;
+    ui.checkbox(&mut next.quick_paste, "Quick-paste with Alt+1 to Alt+9");
+    ui.checkbox(&mut next.include_browser_private, "Keep Chrome and Edge copies marked not for history")
+        .on_hover_text(
+            "Copies from Incognito and InPrivate windows carry this mark. Copies that password managers \
+             exclude are never kept.",
+        );
+    ui.separator();
+    count_setting(ui, "Text lines, at least", &mut next.min_text_lines, 1);
+    count_setting(ui, "Text lines, at most", &mut next.max_text_lines, 1);
+    count_setting(ui, "Visible items, at least", &mut next.min_visible_items, 1);
+    count_setting(ui, "Visible items, at most (0 = any height)", &mut next.max_visible_items, 0)
+        .on_hover_text("Fits the window's height to this many entries in list themes, then scrolls.");
+    ui.horizontal(|ui| {
+        ui.label("Content size");
+        ui.add(egui::DragValue::new(&mut next.content_scale).range(50..=200).suffix(" %").speed(1.0));
+    })
+    .response
+    .on_hover_text("Also Ctrl+Plus, Ctrl+Minus and Ctrl+0.");
+    let next = next.clamped();
+    if next != settings {
+        actions.push(PanelAction::SetSettings(next));
+    }
+}
+
+fn count_setting(ui: &mut Ui, label: &str, value: &mut u8, min: u8) -> Response {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::DragValue::new(value).range(min..=100).speed(0.1));
+        });
+    })
+    .response
+}
+
+/// The window height that shows `fitted` points of list where the list now
+/// has `viewport`, within `(min, max)`.
+fn fit_window_height(window: f32, viewport: f32, fitted: f32, (min, max): (f32, Option<f32>)) -> f32 {
+    let wanted = (window - viewport + fitted).max(min);
+    max.map_or(wanted, |max| wanted.min(max.max(min)))
+}
+
+/// What an entry's menu can change besides reporting actions.
+pub(crate) struct EntryMenu<'m> {
+    pub actions: &'m mut Vec<PanelAction>,
+    pub renaming: &'m mut Option<(i64, String)>,
+    pub revealed: &'m mut HashSet<i64>,
+}
+
+pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
     ui.set_min_width(170.0);
     if ui.add(Button::new("Paste").shortcut_text("Enter")).clicked() {
-        actions.push(PanelAction::Paste(entry.id));
+        menu.actions.push(PanelAction::Paste(entry.id));
+    }
+    if entry.rich && ui.add(Button::new("Paste as text").shortcut_text("Shift+Enter")).clicked() {
+        menu.actions.push(PanelAction::PasteAsText(entry.id));
     }
     let pin = if entry.pinned { "Unpin" } else { "Pin" };
     if ui.add(Button::new(pin).shortcut_text("Ctrl+P")).clicked() {
-        actions.push(PanelAction::TogglePin(entry.id));
+        menu.actions.push(PanelAction::TogglePin(entry.id));
     }
     if ui.add(Button::new("Edit label").shortcut_text("F2")).clicked() {
-        *renaming = Some((entry.id, entry.label.clone().unwrap_or_default()));
+        *menu.renaming = Some((entry.id, entry.label.clone().unwrap_or_default()));
+    }
+    if entry.label.is_some() {
+        let shown = menu.revealed.contains(&entry.id);
+        if ui.button(if shown { "Show label" } else { "Show original" }).clicked() && !menu.revealed.remove(&entry.id) {
+            menu.revealed.insert(entry.id);
+        }
     }
     ui.separator();
     if ui.add(Button::new("Delete").shortcut_text("Ctrl+Del")).clicked() {
-        actions.push(PanelAction::Delete(entry.id));
+        menu.actions.push(PanelAction::Delete(entry.id));
     }
 }
+
 
 /// Key hints along the bottom: keycaps in the Command theme, plain text in
 /// the Terminal theme.
@@ -719,5 +874,20 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
         for (dx, dy) in [(6.0, 10.0), (10.0, 10.0), (10.0, 6.0)] {
             ui.painter().circle_filled(window.right_bottom() - Vec2::new(dx, dy), 1.0, look.text_secondary);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_window_height;
+
+    #[test]
+    fn fitting_resizes_by_the_missing_list_height_within_limits() {
+        // A 600 high window with 400 of list that needs 250 shrinks to 450.
+        assert_eq!(fit_window_height(600.0, 400.0, 250.0, (300.0, Some(1000.0))), 450.0);
+        assert_eq!(fit_window_height(600.0, 400.0, 900.0, (300.0, Some(1000.0))), 1000.0);
+        assert_eq!(fit_window_height(600.0, 400.0, 10.0, (300.0, None)), 300.0);
+        // A screen smaller than the minimum keeps the minimum.
+        assert_eq!(fit_window_height(600.0, 400.0, 900.0, (300.0, Some(200.0))), 300.0);
     }
 }

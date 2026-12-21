@@ -1,28 +1,57 @@
 //! The list layout: one row per entry with a leading icon, tag, swatch or
-//! thumbnail, the title, and the Alt+N hint at the end.
+//! thumbnail, the title (wrapped to the set number of lines), and the Alt+N
+//! hint at the end.
+
+use std::sync::Arc;
 
 use clipcraft_core::Entry;
-use egui::{Align, CornerRadius, FontId, Layout, Popup, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
+use egui::{
+    Align, CornerRadius, FontId, Galley, Layout, Popup, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2, text::LayoutJob,
+};
 
 use crate::theme::{Leading, Look, Selection};
-use crate::widgets::{Icon, Kind, details, entry_color, icon_button, key_hint, paint_cover, title};
+use crate::widgets::{Icon, Kind, entry_color, icon_button, key_hint, key_size, paint_cover};
 use crate::{QUICK_KEYS, Shared, entry_menu};
 
 const LEADING_SLOT: f32 = 32.0;
 const TILE_SIZE: f32 = 42.0;
 const TAG_WIDTH: f32 = 64.0;
+/// Room for the pin and ⋯ buttons beside the Alt+N hint.
+const TRAILING_BUTTONS: f32 = 76.0;
+/// Most characters of an entry laid out as a wrapped preview.
+const WRAP_CHARS: usize = 2000;
 
-pub(crate) fn show(ui: &mut Ui, s: &mut Shared<'_, '_>, visible: &[&Entry]) {
+/// Shows the rows; returns the height the first `fit_items` rows take,
+/// with room kept for `min_items` rows when there are fewer entries.
+pub(crate) fn show(ui: &mut Ui, s: &mut Shared<'_, '_>, visible: &[&Entry]) -> f32 {
+    let (min_items, max_items) = (usize::from(s.settings.min_visible_items), usize::from(s.settings.max_visible_items));
+    let gap = s.look.row_gap;
+    let mut fitted = 0.0;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = s.look.row_gap;
+        ui.spacing_mut().item_spacing.y = gap;
         if s.look.row_cards {
             // Room for the selected card's glow.
             ui.add_space(4.0);
+            fitted += 4.0 + gap;
         }
         for (index, entry) in visible.iter().enumerate() {
-            row(ui, s, index, entry);
+            let height = row(ui, s, index, entry);
+            if index < max_items {
+                fitted += height + gap;
+            }
         }
+        let missing = min_items.saturating_sub(visible.len().min(max_items));
+        fitted += missing as f32 * (min_row_height(ui, s) + gap);
     });
+    fitted
+}
+
+/// The height of a text row showing the minimum number of lines.
+pub(crate) fn min_row_height(ui: &Ui, s: &Shared<'_, '_>) -> f32 {
+    let look = &s.look;
+    let line = ui.ctx().fonts_mut(|f| f.row_height(&title_font(look, Kind::Text)));
+    look.row_height.max(f32::from(s.settings.min_text_lines) * line + (look.row_height - line))
 }
 
 /// The state of one row while it is painted.
@@ -35,25 +64,27 @@ struct RowState {
     inverted: bool,
 }
 
-fn row(ui: &mut Ui, s: &mut Shared<'_, '_>, index: usize, entry: &Entry) {
+/// Paints one row; returns its height.
+fn row(ui: &mut Ui, s: &mut Shared<'_, '_>, index: usize, entry: &Entry) -> f32 {
     let look = s.look;
     let kind = Kind::of(entry);
     let thumbnail = kind == Kind::Image && look.row_thumbnails;
-    let height = if thumbnail { look.image_row_height } else { look.row_height };
     let width = ui.available_width() - if look.row_cards { 4.0 } else { 0.0 };
+    let selected = index == s.selected;
+    let inverted = selected && look.selection == Selection::Solid;
+    let color = if inverted { look.selected_text } else { look.text };
+    let wrapped = (!thumbnail).then(|| wrapped_title(ui, s, index, entry, kind, width, color)).flatten();
+    let height = match &wrapped {
+        _ if thumbnail => look.image_row_height,
+        Some((galley, height)) => height.max(galley.size().y),
+        None => look.row_height,
+    };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     s.respond(index, entry, &response);
     if !ui.is_rect_visible(rect) {
-        return;
+        return height;
     }
-    let selected = index == s.selected;
-    let state = RowState {
-        index,
-        kind,
-        selected,
-        hovered: ui.rect_contains_pointer(rect),
-        inverted: selected && look.selection == Selection::Solid,
-    };
+    let state = RowState { index, kind, selected, hovered: ui.rect_contains_pointer(rect), inverted };
     background(ui, &look, rect, &state);
 
     let inner = rect.shrink2(Vec2::new(if look.row_cards { 12.0 } else { 14.0 }, 0.0));
@@ -64,13 +95,58 @@ fn row(ui: &mut Ui, s: &mut Shared<'_, '_>, index: usize, entry: &Entry) {
         ui.spacing_mut().item_spacing.x = 6.0;
         trailing(ui, s, entry, &state);
         ui.add_space(8.0);
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let color = if state.inverted { look.selected_text } else { look.text };
-            let text = RichText::new(title(entry, 240)).font(title_font(&look, kind)).color(color);
-            ui.add(egui::Label::new(text).truncate().selectable(false));
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| match wrapped {
+            Some((galley, _)) => {
+                ui.add(egui::Label::new(galley).selectable(false));
+            }
+            None => {
+                let text = RichText::new(s.title(entry, 240)).font(title_font(&look, kind)).color(color);
+                ui.add(egui::Label::new(text).truncate().selectable(false));
+            }
         });
     });
-    response.on_hover_text_at_pointer(details(entry));
+    response.on_hover_text_at_pointer(s.details(entry));
+    height
+}
+
+/// The title of a text row wrapped to the set number of lines, and the row
+/// height that keeps room for the minimum lines. `None` when rows show one
+/// line, or for colours and images, which always do.
+fn wrapped_title(
+    ui: &Ui,
+    s: &Shared<'_, '_>,
+    index: usize,
+    entry: &Entry,
+    kind: Kind,
+    width: f32,
+    color: egui::Color32,
+) -> Option<(Arc<Galley>, f32)> {
+    let look = &s.look;
+    let (min_lines, max_lines) = (s.settings.min_text_lines, s.settings.max_text_lines);
+    if max_lines <= 1 || matches!(kind, Kind::Color | Kind::Image) {
+        return None;
+    }
+    let font = title_font(look, kind);
+    let line = ui.ctx().fonts_mut(|f| f.row_height(&font));
+    let leading = match look.leading {
+        Leading::Tags => TAG_WIDTH,
+        Leading::Tiles => TILE_SIZE,
+        _ => LEADING_SLOT,
+    };
+    let hint = if s.settings.quick_paste && index < QUICK_KEYS.len() { key_size(ui, look, "Alt 9").x } else { 0.0 };
+    let text_width = (width - 28.0 - leading - 16.0 - hint - TRAILING_BUTTONS).max(60.0);
+    let text: String = if s.masked(entry) {
+        entry.label.clone().unwrap_or_default()
+    } else {
+        entry.text.trim().replace("\r\n", "\n").chars().take(WRAP_CHARS).collect()
+    };
+    let mut job = LayoutJob::simple(text, font, color, text_width);
+    job.wrap.max_rows = usize::from(max_lines);
+    job.wrap.break_anywhere = kind == Kind::Link;
+    let galley = ui.painter().layout_job(job);
+    let padding = look.row_height - line;
+    let height = (galley.size().y + padding).max(f32::from(min_lines) * line + padding).max(look.row_height);
+    Some((galley, height))
 }
 
 fn title_font(look: &Look, kind: Kind) -> FontId {
@@ -199,15 +275,14 @@ fn colored_icon(ui: &mut Ui, entry: &Entry, kind: Kind) {
 /// selected or hovered row, or a pin mark on a pinned one.
 fn trailing(ui: &mut Ui, s: &mut Shared<'_, '_>, entry: &Entry, state: &RowState) {
     let look = s.look;
-    if state.index < QUICK_KEYS.len() {
+    if s.settings.quick_paste && state.index < QUICK_KEYS.len() {
         key_hint(ui, &look, &format!("Alt {}", state.index + 1), state.inverted);
     }
     let ink = if state.inverted { look.selected_text } else { look.text };
     if look.hover_actions && (state.selected || state.hovered) {
         ui.add_space(4.0);
         let more = ui.add(icon_button(Icon::More, 14.0, ink)).on_hover_text("More");
-        let (actions, renaming) = (&mut *s.actions, &mut *s.renaming);
-        Popup::menu(&more).show(|ui| entry_menu(ui, entry, actions, renaming));
+        Popup::menu(&more).show(|ui| entry_menu(ui, entry, &mut s.menu()));
         let (icon, color, tip) =
             if entry.pinned { (Icon::Pinned, look.accent, "Unpin (Ctrl+P)") } else { (Icon::Pin, ink, "Pin (Ctrl+P)") };
         if ui.add(icon_button(icon, 15.0, color)).on_hover_text(tip).clicked() {

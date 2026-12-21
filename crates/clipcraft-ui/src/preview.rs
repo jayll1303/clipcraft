@@ -4,7 +4,7 @@
 use clipcraft_core::Entry;
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, text::LayoutJob};
 
-use crate::widgets::{Icon, Kind, entry_color, meta, paint_contain, readable_on, title};
+use crate::widgets::{Icon, Kind, entry_color, meta, paint_contain, readable_on};
 use crate::{PanelAction, Shared, icon_text};
 
 const INFO_HEIGHT: f32 = 92.0;
@@ -38,7 +38,7 @@ fn image_stage(ui: &mut Ui, s: &mut Shared<'_, '_>, stage: Rect, entry: &Entry) 
 fn color_stage(ui: &Ui, s: &Shared<'_, '_>, stage: Rect, entry: &Entry) -> Rect {
     let fill = entry_color(entry).unwrap_or(s.look.input);
     ui.painter().rect(stage, CornerRadius::same(12), fill, Stroke::new(1.0, s.look.divider), StrokeKind::Inside);
-    let text = title(entry, 40);
+    let text = s.title(entry, 40);
     ui.painter().text(stage.center(), Align2::CENTER_CENTER, text, s.look.bold(34.0), readable_on(fill));
     stage
 }
@@ -48,7 +48,12 @@ fn text_stage(ui: &Ui, s: &Shared<'_, '_>, stage: Rect, entry: &Entry, kind: Kin
     ui.painter().rect(stage, CornerRadius::same(12), look.input, Stroke::new(1.0, look.divider), StrokeKind::Inside);
     let inner = stage.shrink(18.0);
     let font = if kind == Kind::Code { egui::FontId::monospace(15.0) } else { look.font(16.0) };
-    let text: String = entry.text.chars().take(4000).collect();
+    // A masking label keeps the content hidden in the preview too.
+    let text: String = if s.masked(entry) {
+        entry.label.clone().unwrap_or_default()
+    } else {
+        entry.text.chars().take(4000).collect()
+    };
     let mut job = LayoutJob::simple(text, font, look.text, inner.width());
     job.wrap.max_rows = ((inner.height() / 22.0) as usize).max(1);
     job.wrap.break_anywhere = kind == Kind::Link;
@@ -64,7 +69,7 @@ fn info(ui: &mut Ui, s: &mut Shared<'_, '_>, area: Rect, entry: &Entry) {
     let pin = Rect::from_min_size(egui::pos2(paste.left() - 12.0 - 56.0, paste.top()), Vec2::new(56.0, BUTTON_HEIGHT));
     let text_width = (pin.left() - area.left() - 16.0).max(40.0);
 
-    let heading = if entry.image.is_some() && entry.label.is_none() { "Image".to_owned() } else { title(entry, 120) };
+    let heading = if entry.image.is_some() && entry.label.is_none() { "Image".to_owned() } else { s.title(entry, 120) };
     let mut job = LayoutJob::simple_singleline(heading, look.bold(22.0), look.text);
     job.wrap.max_width = text_width;
     job.wrap.max_rows = 1;

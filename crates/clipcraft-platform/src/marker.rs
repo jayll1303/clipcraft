@@ -22,26 +22,31 @@ mod imp {
     /// `CanUploadToCloudClipboard` is left out: like Windows' own history,
     /// local-only ClipCraft may keep content that must not be synced.
     const ZERO_MEANS_EXCLUDE: [&str; 1] = ["CanIncludeInClipboardHistory"];
+    /// Formats Chromium (Chrome, Edge) writes with copies from web pages.
+    const CHROMIUM_FORMAT_PREFIXES: [&str; 2] = ["Chromium internal source", "Chromium Web Custom MIME Data Format"];
 
     pub fn current() -> Option<u64> {
         clipboard_win::raw::seq_num().map(|n| u64::from(n.get()))
     }
 
-    pub fn privacy() -> Privacy {
+    /// With `include_browser_private`, a Chromium copy whose only marker is
+    /// "not for clipboard history" is allowed; explicit exclusions still win.
+    pub fn privacy(include_browser_private: bool) -> Privacy {
         let Ok(_open) = clipboard_win::Clipboard::new_attempts(10) else { return Privacy::Busy };
         let available = |name: &str| clipboard_win::register_format(name).filter(|f| clipboard_win::is_format_avail(f.get()));
         if EXCLUDE_FORMATS.iter().any(|name| available(name).is_some()) {
             return Privacy::Private;
         }
-        for name in ZERO_MEANS_EXCLUDE {
-            if let Some(format) = available(name) {
-                let mut value = Vec::new();
-                if clipboard_win::raw::get_vec(format.get(), &mut value).is_ok() && value.iter().all(|b| *b == 0) {
-                    return Privacy::Private;
-                }
-            }
-        }
-        Privacy::Allowed
+        let names = || clipboard_win::raw::EnumFormats::new().filter_map(clipboard_win::raw::format_name_big);
+        super::decide(
+            ZERO_MEANS_EXCLUDE.iter().any(|name| {
+                available(name).is_some_and(|format| {
+                    let mut value = Vec::new();
+                    clipboard_win::raw::get_vec(format.get(), &mut value).is_ok() && value.iter().all(|b| *b == 0)
+                })
+            }),
+            include_browser_private && super::is_chromium(names(), &CHROMIUM_FORMAT_PREFIXES),
+        )
     }
 }
 
@@ -62,9 +67,44 @@ mod imp {
         Some(hasher.finish())
     }
 
-    pub fn privacy() -> Privacy {
+    pub fn privacy(_include_browser_private: bool) -> Privacy {
         Privacy::Allowed
     }
 }
 
 pub use imp::{current, privacy};
+
+/// Content marked "not for history" stays out unless it came from Chromium
+/// and the user opted in to such copies.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decide(not_for_history: bool, opted_in_chromium: bool) -> Privacy {
+    if not_for_history && !opted_in_chromium { Privacy::Private } else { Privacy::Allowed }
+}
+
+/// Whether any clipboard format name shows a Chromium copy.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_chromium(mut names: impl Iterator<Item = String>, prefixes: &[&str]) -> bool {
+    names.any(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Privacy, decide, is_chromium};
+
+    const PREFIXES: [&str; 2] = ["Chromium internal source", "Chromium Web Custom MIME Data Format"];
+
+    #[test]
+    fn only_opted_in_chromium_copies_pass_the_history_marker() {
+        assert!(matches!(decide(false, false), Privacy::Allowed));
+        assert!(matches!(decide(true, false), Privacy::Private));
+        assert!(matches!(decide(true, true), Privacy::Allowed));
+    }
+
+    #[test]
+    fn recognises_chromium_formats() {
+        let names = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>().into_iter();
+        assert!(is_chromium(names(&["HTML Format", "Chromium internal source URL"]), &PREFIXES));
+        assert!(is_chromium(names(&["Chromium internal source RFH token"]), &PREFIXES));
+        assert!(!is_chromium(names(&["HTML Format", "CanIncludeInClipboardHistory"]), &PREFIXES));
+    }
+}

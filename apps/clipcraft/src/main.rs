@@ -2,9 +2,11 @@
 //! pastes any entry back from a keyboard-first window.
 //!
 //! Options: `--hidden` starts in the tray. `CLIPCRAFT_HOTKEY` overrides the
-//! global shortcut (default `ctrl+alt+KeyV`), `CLIPCRAFT_DATA_DIR` the folder
-//! of the history database. The chosen theme is kept in a `theme` file next
-//! to the history.
+//! global shortcut (default `ctrl+alt+KeyV`), `CLIPCRAFT_PINNED_HOTKEY` the
+//! one that opens the Pinned tab (default `ctrl+alt+shift+KeyV`, empty
+//! turns it off), `CLIPCRAFT_DATA_DIR` the folder of the history database. The chosen
+//! theme is kept in a `theme` file and the other settings in a `settings`
+//! file next to the history.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -18,7 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clipcraft_core::{Captured, Entry, Retention};
+use clipcraft_core::{Captured, Entry, Retention, Settings, Tab};
 use clipcraft_platform::{SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
@@ -27,13 +29,17 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 const DEFAULT_HOTKEY: &str = "ctrl+alt+KeyV";
+/// Opens the window on the Pinned tab, as Win+Alt+V does in Win+V Panel
+/// Tweaks. That mod keeps Win+Alt+V, so ClipCraft adds Shift to its own.
+const DEFAULT_PINNED_HOTKEY: &str = "ctrl+alt+shift+KeyV";
 /// Time for the previous app to take focus back before Ctrl+V is pressed.
 const PASTE_DELAY: Duration = Duration::from_millis(120);
 
 /// Everything that reaches the app from other threads and the OS.
 pub enum AppEvent {
     Captured(Captured),
-    ToggleWindow,
+    /// Shows the window on the tab, or hides it if it already shows that tab.
+    ToggleWindow(Tab),
     ShowWindow,
     TogglePause,
     SetTheme(ThemeId),
@@ -70,9 +76,14 @@ fn main() -> eframe::Result {
     let hotkeys = GlobalHotKeyManager::new().ok();
     let hotkey_text = std::env::var("CLIPCRAFT_HOTKEY").unwrap_or_else(|_| DEFAULT_HOTKEY.to_owned());
     let hotkey_result = register_hotkey(hotkeys.as_ref(), &hotkey_text);
+    let pinned_text = std::env::var("CLIPCRAFT_PINNED_HOTKEY").unwrap_or_else(|_| DEFAULT_PINNED_HOTKEY.to_owned());
+    let pinned_result =
+        (!pinned_text.trim().is_empty()).then(|| register_hotkey(hotkeys.as_ref(), &pinned_text));
 
     let theme = load_theme(&dir);
-    let (size, min_size) = theme.window_size();
+    let settings = load_settings(&dir);
+    let (theme_size, min_size) = theme.window_size();
+    let size = settings.window_size.map_or(theme_size, |(w, h)| egui::vec2(w, h).max(min_size));
     let viewport = egui::ViewportBuilder::default()
         .with_title("ClipCraft")
         .with_inner_size(size)
@@ -94,27 +105,39 @@ fn main() -> eframe::Result {
             let events = EventSender { sender, ctx: cc.egui_ctx.clone() };
             let instance = primary.serve(events.clone());
             let shortcut = pretty_shortcut(&hotkey_text);
-            let hotkey_status = match hotkey_result {
-                Ok(hotkey) => {
-                    let on_hotkey = events.clone();
-                    let id = hotkey.id();
-                    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-                        if event.id == id && event.state == HotKeyState::Pressed {
-                            on_hotkey.send(AppEvent::ToggleWindow);
-                        }
-                    }));
-                    None
-                }
-                Err(_) => Some(format!(
+            let mut routes = Vec::new();
+            let mut problems = Vec::new();
+            match &hotkey_result {
+                Ok(hotkey) => routes.push((hotkey.id(), Tab::All)),
+                Err(_) => problems.push(format!(
                     "{shortcut} is already used by another app, so ClipCraft opens from the tray icon. \
                      Set CLIPCRAFT_HOTKEY (for example ctrl+shift+KeyV) to choose another shortcut."
                 )),
-            };
+            }
+            match &pinned_result {
+                Some(Ok(hotkey)) => routes.push((hotkey.id(), Tab::Pinned)),
+                Some(Err(_)) => problems.push(format!(
+                    "{} is already used by another app, so it cannot open the Pinned tab. \
+                     Set CLIPCRAFT_PINNED_HOTKEY to another shortcut, or to nothing to turn it off.",
+                    pretty_shortcut(&pinned_text)
+                )),
+                None => {}
+            }
+            let on_hotkey = events.clone();
+            GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+                if event.state == HotKeyState::Pressed
+                    && let Some((_, tab)) = routes.iter().find(|(id, _)| *id == event.id)
+                {
+                    on_hotkey.send(AppEvent::ToggleWindow(*tab));
+                }
+            }));
+            let hotkey_status = (!problems.is_empty()).then(|| problems.join(" "));
             let clipboard = SystemClipboard::new();
+            clipboard.set_include_browser_private(settings.include_browser_private);
             let on_capture = events.clone();
             clipboard.watch(move |captured| on_capture.send(AppEvent::Captured(captured)));
             let tray = tray::Tray::create(&events, theme).map_err(|e| eprintln!("ClipCraft tray: {e}")).ok();
-            let shortcut = hotkey_status.is_none().then_some(shortcut);
+            let shortcut = hotkey_result.is_ok().then_some(shortcut);
             let parts = Parts {
                 store,
                 clipboard,
@@ -126,6 +149,7 @@ fn main() -> eframe::Result {
                 instance,
                 dir,
                 theme,
+                settings,
             };
             Ok(Box::new(ClipCraft::new(&cc.egui_ctx, parts, !start_hidden)))
         }),
@@ -160,11 +184,29 @@ fn save_theme(dir: &std::path::Path, theme: ThemeId) -> std::io::Result<()> {
     std::fs::write(dir.join(THEME_FILE), theme.slug())
 }
 
+const SETTINGS_FILE: &str = "settings";
+
+fn load_settings(dir: &std::path::Path) -> Settings {
+    std::fs::read_to_string(dir.join(SETTINGS_FILE)).map(|text| Settings::parse(&text)).unwrap_or_default()
+}
+
+fn save_settings(dir: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
+    std::fs::write(dir.join(SETTINGS_FILE), settings.to_text())
+}
+
+/// The content scale as an egui zoom factor.
+fn zoom_of(settings: &Settings) -> f32 {
+    f32::from(settings.content_scale) / 100.0
+}
+
 /// "ctrl+alt+KeyV" as people write it: "Ctrl+Alt+V".
 fn pretty_shortcut(text: &str) -> String {
     text.split('+')
         .map(|part| {
             let part = part.trim();
+            if part.eq_ignore_ascii_case("super") || part.eq_ignore_ascii_case("win") {
+                return "Win".to_owned();
+            }
             let key = part.strip_prefix("Key").or_else(|| part.strip_prefix("Digit")).unwrap_or(part);
             let mut chars = key.chars();
             chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
@@ -213,6 +255,7 @@ struct Parts {
     instance: instance::PrimaryGuard,
     dir: PathBuf,
     theme: ThemeId,
+    settings: Settings,
 }
 
 struct ClipCraft {
@@ -234,8 +277,9 @@ struct ClipCraft {
     /// the user clicks away like the Win+V panel does.
     was_focused: bool,
     /// Entry to paste once every modifier key is up, so Alt+1 does not
-    /// arrive in the target app as Ctrl+Alt+V.
-    pending_paste: Option<i64>,
+    /// arrive in the target app as Ctrl+Alt+V; `true` pastes it as plain
+    /// text.
+    pending_paste: Option<(i64, bool)>,
     quitting: bool,
 }
 
@@ -258,9 +302,11 @@ impl ClipCraft {
             quitting: false,
         };
         app.panel.set_theme(ctx, parts.theme);
+        app.panel.set_settings(parts.settings);
+        ctx.set_zoom_factor(zoom_of(&parts.settings));
         app.panel.set_status(parts.hotkey_status);
         app.panel.set_shortcut(parts.shortcut);
-        app.panel.reset_for_show();
+        app.panel.reset_for_show(Tab::All);
         app.prune();
         app.reload();
         app
@@ -287,17 +333,20 @@ impl ClipCraft {
         result.map_err(|e| self.panel.set_status(Some(format!("{what}: {e}")))).ok()
     }
 
-    fn show(&mut self, ctx: &egui::Context) {
-        self.panel.reset_for_show();
+    fn show(&mut self, ctx: &egui::Context, tab: Tab) {
+        self.panel.reset_for_show(tab);
         self.reload();
         self.visible = true;
         self.was_focused = false;
         if let Some((x, y)) = cursor_position() {
             let preferred = self.panel.theme().window_size().0;
+            let zoom = ctx.zoom_factor();
             let (scale, window, screen) = ctx.input(|i| {
                 let viewport = i.viewport();
                 let window = viewport.outer_rect.map_or(preferred, |r| r.size());
-                (viewport.native_pixels_per_point.unwrap_or(1.0), window, viewport.monitor_size)
+                // Points include the content size (zoom), like the position
+                // the window is moved to.
+                (viewport.native_pixels_per_point.unwrap_or(1.0) * zoom, window, viewport.monitor_size)
             });
             let pointer = egui::pos2(x as f32 / scale, y as f32 / scale);
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position_near(pointer, window, screen)));
@@ -307,9 +356,33 @@ impl ClipCraft {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
+    /// Hides the window and remembers its size for the next start.
     fn hide(&mut self, ctx: &egui::Context) {
         self.visible = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // Kept without the content size, as the window is created at start.
+        let zoom = ctx.zoom_factor();
+        let size = ctx.input(|i| i.viewport().inner_rect.map(|r| ((r.width() * zoom).round(), (r.height() * zoom).round())));
+        if let Some(size) = size {
+            let mut settings = self.panel.settings();
+            if settings.window_size != Some(size) {
+                settings.window_size = Some(size);
+                self.set_settings(ctx, settings);
+            }
+        }
+    }
+
+    /// Applies and saves changed settings.
+    fn set_settings(&mut self, ctx: &egui::Context, settings: Settings) {
+        let settings = settings.clamped();
+        let old = self.panel.settings();
+        self.panel.set_settings(settings);
+        self.clipboard.set_include_browser_private(settings.include_browser_private);
+        if settings.content_scale != old.content_scale {
+            ctx.set_zoom_factor(zoom_of(&settings));
+        }
+        let saved = save_settings(&self.dir, &settings);
+        self.report("Could not save the settings", saved);
     }
 
     /// Switches theme, resizes the window to the theme's layout and
@@ -328,6 +401,10 @@ impl ClipCraft {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         let saved = save_theme(&self.dir, theme);
         self.report("Could not save the theme", saved);
+        // The new layout starts from its own size.
+        let mut settings = self.panel.settings();
+        settings.window_size = None;
+        self.set_settings(ctx, settings);
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -346,8 +423,9 @@ impl ClipCraft {
                     self.reload();
                 }
             }
-            AppEvent::ToggleWindow if self.visible => self.hide(ctx),
-            AppEvent::ToggleWindow | AppEvent::ShowWindow => self.show(ctx),
+            AppEvent::ToggleWindow(tab) if self.visible && self.panel.tab() == tab => self.hide(ctx),
+            AppEvent::ToggleWindow(tab) => self.show(ctx, tab),
+            AppEvent::ShowWindow => self.show(ctx, Tab::All),
             AppEvent::TogglePause => self.set_paused(!self.clipboard.is_paused()),
             AppEvent::SetTheme(theme) => self.set_theme(ctx, theme),
             AppEvent::Quit => {
@@ -360,7 +438,15 @@ impl ClipCraft {
     fn handle_action(&mut self, ctx: &egui::Context, action: PanelAction) {
         let result = match action {
             PanelAction::Paste(id) => {
-                self.pending_paste = Some(id);
+                self.pending_paste = Some((id, false));
+                Ok(())
+            }
+            PanelAction::PasteAsText(id) => {
+                self.pending_paste = Some((id, true));
+                Ok(())
+            }
+            PanelAction::SetSettings(settings) => {
+                self.set_settings(ctx, settings);
                 Ok(())
             }
             PanelAction::TogglePin(id) => {
@@ -392,11 +478,12 @@ impl ClipCraft {
         }
     }
 
-    /// Puts the entry on the clipboard, hides the window and presses Ctrl+V
-    /// in the app that gets focus back.
-    fn paste(&mut self, ctx: &egui::Context, id: i64) {
+    /// Puts the entry on the clipboard, without formatting if `plain`, hides
+    /// the window and presses Ctrl+V in the app that gets focus back.
+    fn paste(&mut self, ctx: &egui::Context, id: i64, plain: bool) {
         let content = self.store.content(id);
         let Some(Some(content)) = self.report("Could not load entry", content) else { return };
+        let content = if plain { content.into_plain() } else { content };
         let written = self.clipboard.write(&content);
         if self.report("Could not write clipboard", written).is_none() {
             return;
@@ -428,13 +515,23 @@ impl eframe::App for ClipCraft {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide(ctx);
         }
-        if let Some(id) = self.pending_paste {
+        if let Some((id, plain)) = self.pending_paste {
             if ctx.input(|i| i.modifiers.any()) {
                 ctx.request_repaint_after(Duration::from_millis(16));
             } else {
                 self.pending_paste = None;
-                self.paste(ctx, id);
+                self.paste(ctx, id, plain);
             }
+        }
+        // Ctrl+Plus, Ctrl+Minus and Ctrl+0 change egui's zoom; keep it.
+        let scale = (ctx.zoom_factor() * 100.0).round().clamp(50.0, 200.0) as u16;
+        let mut settings = self.panel.settings();
+        if scale != settings.content_scale {
+            settings.content_scale = scale;
+            self.set_settings(ctx, settings);
+        } else if (ctx.zoom_factor() - zoom_of(&settings)).abs() > 0.004 {
+            // Zoomed past the allowed range: back to the nearest size kept.
+            ctx.set_zoom_factor(zoom_of(&settings));
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         if self.visible && self.was_focused && !focused && self.pending_paste.is_none() {
@@ -470,7 +567,8 @@ mod tests {
     #[test]
     fn shortcuts_read_like_windows() {
         assert_eq!(pretty_shortcut("ctrl+alt+KeyV"), "Ctrl+Alt+V");
-        assert_eq!(pretty_shortcut("shift+super+Digit1"), "Shift+Super+1");
+        assert_eq!(pretty_shortcut("shift+super+Digit1"), "Shift+Win+1");
+        assert_eq!(pretty_shortcut("ctrl+alt+shift+KeyV"), "Ctrl+Alt+Shift+V");
     }
 
     #[test]

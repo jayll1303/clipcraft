@@ -74,6 +74,7 @@ mod tests {
             created_at: 0,
             used_at: 0,
             image: None,
+            rich: false,
         }
     }
 
