@@ -7,9 +7,11 @@ pub mod entry;
 pub mod filter;
 pub mod flavor;
 pub mod retention;
+pub mod settings;
 
 pub use color::Rgba;
 pub use entry::{Captured, Entry, EntryKind, ImageMeta, RgbaImage};
 pub use filter::{Tab, filter_entries};
 pub use flavor::{TextFlavor, text_flavor};
 pub use retention::{PruneCandidate, Retention};
+pub use settings::{MAX_LABEL_CHARS, Settings, limit_label};
