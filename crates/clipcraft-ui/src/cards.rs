@@ -11,7 +11,7 @@ use egui::{
 };
 
 use crate::theme::{CardStyle, Look};
-use crate::widgets::{Icon, Kind, details, entry_color, key_size, paint_cover, paint_key, readable_on, title};
+use crate::widgets::{Icon, Kind, entry_color, key_size, paint_cover, paint_key, readable_on};
 use crate::{QUICK_KEYS, Shared};
 
 const GRID_GAP: f32 = 16.0;
@@ -83,8 +83,10 @@ fn card(ui: &mut Ui, s: &mut Shared<'_, '_>, index: usize, entry: &Entry, rect: 
         CardStyle::Paper => paper(ui, s, &card),
         CardStyle::Shelf => shelf_card(ui, s, &card),
     }
-    key(ui, &look, &card);
-    response.on_hover_text_at_pointer(details(entry));
+    if s.settings.quick_paste {
+        key(ui, &look, &card);
+    }
+    response.on_hover_text_at_pointer(s.details(entry));
 }
 
 fn card_fill(look: &Look, kind: Kind, entry: &Entry) -> Color32 {
@@ -182,7 +184,7 @@ fn image(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>, rect: Rect, radiu
 fn brutal(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>) {
     let look = s.look;
     let inner = card.rect.shrink(16.0);
-    let text = title(card.entry, 200);
+    let text = s.title(card.entry, 200);
     match card.kind {
         Kind::Image => {
             let photo = card.rect.shrink(9.0);
@@ -225,7 +227,7 @@ fn brutal(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>) {
 fn paper(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>) {
     let look = s.look;
     let inner = card.rect.shrink(22.0);
-    let text = title(card.entry, 200);
+    let text = s.title(card.entry, 200);
     match card.kind {
         Kind::Image => image(ui, s, card, card.rect.shrink(1.0), 11),
         Kind::Color => {
@@ -291,7 +293,7 @@ fn handwriting(ui: &Ui, look: &Look, card: &Card<'_>, inner: Rect, text: &str) {
 fn shelf_card(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>) {
     let look = s.look;
     let inner = card.rect.shrink(18.0);
-    let text = title(card.entry, 200);
+    let text = s.title(card.entry, 200);
     let bottom_text = |ui: &Ui, font: FontId, rows: usize| {
         let galley = text_block(ui, &text, font, card.ink, inner.width(), rows);
         ui.painter().galley(Pos2::new(inner.left(), inner.bottom() - galley.size().y), galley, card.ink);

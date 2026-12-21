@@ -32,6 +32,8 @@ pub type Result<T> = std::result::Result<T, PlatformError>;
 #[derive(Clone, Default)]
 pub struct SystemClipboard {
     paused: Arc<AtomicBool>,
+    /// Keep Chrome and Edge copies marked only as "not for history".
+    include_browser_private: Arc<AtomicBool>,
     /// The change marker of the clipboard content last seen or written by
     /// ClipCraft; held while reading or writing so our own writes are never
     /// captured as new content.
@@ -51,6 +53,13 @@ impl SystemClipboard {
     /// picked up on resume.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Whether Chrome and Edge copies marked only as "not for clipboard
+    /// history" (private windows mark their copies so) are kept. Explicit
+    /// exclusions, such as password managers set, are always honoured.
+    pub fn set_include_browser_private(&self, include: bool) {
+        self.include_browser_private.store(include, Ordering::Relaxed);
     }
 
     /// Calls `on_capture` from a background thread for each new clipboard
@@ -86,7 +95,7 @@ impl SystemClipboard {
             *last_seen = Some(current);
             return None;
         }
-        match marker::privacy() {
+        match marker::privacy(self.include_browser_private.load(Ordering::Relaxed)) {
             marker::Privacy::Busy => return None,
             marker::Privacy::Private => {
                 *last_seen = Some(current);
@@ -105,6 +114,7 @@ impl SystemClipboard {
         let mut clipboard = arboard::Clipboard::new()?;
         match content {
             Captured::Text(text) => clipboard.set_text(text.as_str())?,
+            Captured::Rich { text, html } => clipboard.set_html(html.as_str(), Some(text.as_str()))?,
             Captured::Image(image) => clipboard.set_image(arboard::ImageData {
                 width: image.width as usize,
                 height: image.height as usize,
@@ -123,7 +133,15 @@ fn read_content() -> Option<Captured> {
     if let Ok(text) = clipboard.get_text()
         && !text.trim().is_empty()
     {
-        return (text.len() <= MAX_TEXT_BYTES).then_some(Captured::Text(text));
+        if text.len() > MAX_TEXT_BYTES {
+            return None;
+        }
+        // Formatting is kept, as Windows' clipboard history does, unless it
+        // is too large to keep.
+        return Some(match clipboard.get().html() {
+            Ok(html) if !html.trim().is_empty() && html.len() <= MAX_TEXT_BYTES => Captured::Rich { text, html },
+            _ => Captured::Text(text),
+        });
     }
     let image = clipboard.get_image().ok()?;
     let pixels = image.width as u64 * image.height as u64;

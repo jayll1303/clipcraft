@@ -171,9 +171,10 @@ pub(crate) fn readable_on(fill: Color32) -> Color32 {
     if luma > 150.0 { Color32::from_rgb(0x11, 0x11, 0x11) } else { Color32::WHITE }
 }
 
-/// The main text of a row or card: the label if there is one, else the content.
-pub(crate) fn title(entry: &Entry, max_chars: usize) -> String {
-    if let Some(label) = &entry.label {
+/// The main text of a row or card: the label while it masks the entry,
+/// else the content.
+pub(crate) fn title(entry: &Entry, max_chars: usize, masked: bool) -> String {
+    if masked && let Some(label) = &entry.label {
         return label.clone();
     }
     match (entry.kind, entry.image) {
@@ -183,10 +184,13 @@ pub(crate) fn title(entry: &Entry, max_chars: usize) -> String {
     }
 }
 
-/// What the tooltip and preview show besides the title.
-pub(crate) fn details(entry: &Entry) -> String {
+/// What the tooltip shows besides the title. A masking label keeps the
+/// content hidden here too.
+pub(crate) fn details(entry: &Entry, masked: bool) -> String {
     let mut lines = Vec::new();
-    if entry.label.is_some() || entry.kind == EntryKind::Text {
+    if masked {
+        lines.push("Label hides this text. Use Show original in its menu to see it.".to_owned());
+    } else if entry.label.is_some() || entry.kind == EntryKind::Text {
         let preview: String = entry.text.lines().take(8).collect::<Vec<_>>().join("\n").chars().take(400).collect();
         if !preview.trim().is_empty() {
             lines.push(preview);
@@ -204,7 +208,8 @@ pub(crate) fn meta(entry: &Entry) -> Option<String> {
     if let Some(image) = entry.image {
         return Some(format!("{} × {} PNG · {}", image.width, image.height, human_bytes(image.bytes)));
     }
-    (entry.kind == EntryKind::Text).then(|| format!("{} characters", entry.text.chars().count()))
+    let formatted = if entry.rich { " · formatted" } else { "" };
+    (entry.kind == EntryKind::Text).then(|| format!("{} characters{formatted}", entry.text.chars().count()))
 }
 
 pub(crate) fn human_bytes(bytes: u64) -> String {
@@ -366,21 +371,32 @@ mod tests {
             created_at: 0,
             used_at: 0,
             image: None,
+            rich: false,
         }
     }
 
     #[test]
     fn details_cover_what_the_row_hides() {
-        assert_eq!(details(&entry("#FF6842")), "#FF6842 · RGB(255, 104, 66) · HSL(12, 100%, 63%)");
-        assert_eq!(details(&entry("hello")), "hello\n5 characters");
-        let mut labelled = entry("me@work.example");
-        labelled.label = Some("Work email".into());
-        assert!(details(&labelled).starts_with("me@work.example"));
+        assert_eq!(details(&entry("#FF6842"), false), "#FF6842 · RGB(255, 104, 66) · HSL(12, 100%, 63%)");
+        assert_eq!(details(&entry("hello"), false), "hello\n5 characters");
+        let mut rich = entry("hello");
+        rich.rich = true;
+        assert_eq!(details(&rich, false), "hello\n5 characters · formatted");
         let mut image = entry("");
         image.kind = EntryKind::Image;
         image.image = Some(ImageMeta { width: 1920, height: 1080, bytes: 24 * 1024 });
-        assert_eq!(details(&image), "1920 × 1080 PNG · 24 KB");
-        assert_eq!(title(&image, 80), "1920 × 1080");
+        assert_eq!(details(&image, false), "1920 × 1080 PNG · 24 KB");
+        assert_eq!(title(&image, 80, false), "1920 × 1080");
+    }
+
+    #[test]
+    fn labels_mask_the_content_until_revealed() {
+        let mut labelled = entry("sk-live-secret");
+        labelled.label = Some("Stripe key".into());
+        assert_eq!(title(&labelled, 80, true), "Stripe key");
+        assert!(!details(&labelled, true).contains("sk-live"));
+        assert_eq!(title(&labelled, 80, false), "sk-live-secret");
+        assert!(details(&labelled, false).starts_with("sk-live-secret"));
     }
 
     #[test]

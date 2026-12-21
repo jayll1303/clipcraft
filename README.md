@@ -14,9 +14,14 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
 ## Features
 
 - Captures text, colours (`#FF6842`, `rgb(...)`, `hsl(...)`) and images from the
-  system clipboard, with duplicate copies collapsed into one entry.
-- Search-as-you-type, an All / Pinned tab, pinning, labels and deletion.
+  system clipboard, with duplicate copies collapsed into one entry. Formatted
+  text keeps its formatting and can also be pasted as plain text.
+- Search-as-you-type, an All / Pinned tab, pinning, labels and deletion. A
+  label hides the entry's content until you choose Show original.
 - Quick paste with `Alt+1`–`Alt+9`, or `Enter` on the selected entry.
+- The Win+V Panel Tweaks settings: text lines per entry, fitting the window
+  to a number of entries, content size, quick-paste on or off, and Chrome/Edge
+  private copies (off by default).
 - Nine themes that change both the look and the layout: list, preview, card
   grid and shelf.
 - Tray icon, global shortcut and single-instance handling: launching it again
@@ -25,6 +30,9 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   paused from the window or the tray.
 - History stays in one local SQLite file. Unpinned entries expire after 30
   days, past 500 entries or past 256 MB of images.
+
+See [the feature inventory](plans/261222-0248-port-clipboard-mods/feature-inventory.md)
+for what came over from Win+V and Win+V Panel Tweaks and what did not.
 
 Planned: collections and smart lists, paste stack, colour-format
 transformations, snippets and backup/export.
@@ -50,9 +58,12 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 | Key | Action |
 |---|---|
 | `Ctrl+Alt+V` | Show or hide the window (set `CLIPCRAFT_HOTKEY`, e.g. `ctrl+shift+KeyV`) |
-| Type | Search text and labels |
+| `Ctrl+Alt+Shift+V` | Show the window on the Pinned tab (set `CLIPCRAFT_PINNED_HOTKEY`) |
+| Type, `Ctrl+F` | Search text and labels |
 | `↑` `↓` (`←` `→` in card themes), `Enter` | Select, paste |
+| `Shift+Enter` | Paste formatted text as plain text |
 | `Alt+1`–`9` | Paste that entry |
+| `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` | Content size |
 | `Ctrl+P` / `F2` / `Ctrl+Del` | Pin / label / delete |
 | `Ctrl+Tab` | Switch between All and Pinned |
 | `Esc` | Clear search, then hide |
@@ -75,15 +86,32 @@ Closing the window hides it; quit from the tray menu.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CLIPCRAFT_DATA_DIR` | `%APPDATA%\ClipCraft\ClipCraft` | Where the SQLite database and the `theme` file live |
+| `CLIPCRAFT_DATA_DIR` | `%APPDATA%\ClipCraft\ClipCraft` | Where the SQLite database and the `theme` and `settings` files live |
 | `CLIPCRAFT_HOTKEY` | `Ctrl+Alt+V` | Global shortcut, in the `global-hotkey` syntax (`ctrl+shift+KeyV`) |
+| `CLIPCRAFT_PINNED_HOTKEY` | `Ctrl+Alt+Shift+V` | Shortcut that opens the Pinned tab; empty turns it off |
+
+The window's ⋯ menu › Settings changes the rest, saved at once in the
+`settings` file:
+
+| Setting | Default | Effect |
+|---|---|---|
+| Quick-paste with Alt+1 to Alt+9 | on | Off hides the hints and the shortcuts |
+| Keep Chrome and Edge copies marked not for history | off | Keeps Incognito and InPrivate copies; password-manager exclusions still apply |
+| Text lines, at least / at most | 1 / 1 | Lines each text entry reserves and wraps to in list themes |
+| Visible items, at least / at most | 1 / 0 | Above 0, list themes fit the window's height to that many entries, then scroll |
+| Content size | 100 % | Scales everything in the window |
+
+The window's size is kept too; switching theme starts from the theme's size.
 
 ## Privacy
 
 History stays in one SQLite file on this machine. Content marked by password
 managers (`ExcludeClipboardContentFromMonitorProcessing`,
 `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory = 0`) is never stored.
-Nothing is sent over the network.
+The one exception is opt-in: with "Keep Chrome and Edge copies marked not for
+history" on, a Chrome or Edge copy whose only mark is
+`CanIncludeInClipboardHistory = 0` is kept. Labels hide what an entry holds on
+screen; they do not encrypt it. Nothing is sent over the network.
 
 ## Architecture
 

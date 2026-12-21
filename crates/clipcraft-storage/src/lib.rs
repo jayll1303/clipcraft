@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use clipcraft_core::{Captured, Entry, EntryKind, ImageMeta, PruneCandidate, Retention, RgbaImage};
+use clipcraft_core::{Captured, Entry, EntryKind, ImageMeta, PruneCandidate, Retention, RgbaImage, limit_label};
 use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage as Buffer};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -41,13 +41,17 @@ CREATE TABLE IF NOT EXISTS entries (
     width INTEGER,
     height INTEGER,
     png BLOB,
-    thumb BLOB
+    thumb BLOB,
+    html TEXT
 );
 CREATE INDEX IF NOT EXISTS entries_used_at ON entries (used_at DESC);
-PRAGMA user_version = 1;
 ";
 
-const ENTRY_COLUMNS: &str = "id, kind, text, label, pinned, created_at, used_at, width, height, length(png)";
+/// Version 2 added the `html` column for formatted text.
+const SCHEMA_VERSION: i64 = 2;
+
+const ENTRY_COLUMNS: &str =
+    "id, kind, text, label, pinned, created_at, used_at, width, height, length(png), html IS NOT NULL";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
@@ -62,6 +66,7 @@ impl Store {
 
     fn init(db: Connection) -> Result<Store> {
         db.execute_batch(SCHEMA)?;
+        migrate(&db)?;
         Ok(Store { db })
     }
 
@@ -71,16 +76,23 @@ impl Store {
         let hash = captured.content_hash();
         let existing: Option<i64> =
             self.db.query_row("SELECT id FROM entries WHERE hash = ?1", [&hash[..]], |row| row.get(0)).optional()?;
+        let html = match captured {
+            Captured::Rich { html, .. } => Some(html.as_str()),
+            _ => None,
+        };
         if let Some(id) = existing {
             self.touch(id, now)?;
+            if !matches!(captured, Captured::Image(_)) {
+                self.db.execute("UPDATE entries SET html = ?2 WHERE id = ?1", params![id, html])?;
+            }
             return Ok(id);
         }
         let kind = captured.kind().code();
         match captured {
-            Captured::Text(text) => {
+            Captured::Text(text) | Captured::Rich { text, .. } => {
                 self.db.execute(
-                    "INSERT INTO entries (kind, text, hash, created_at, used_at) VALUES (?1, ?2, ?3, ?4, ?4)",
-                    params![kind, text, &hash[..], now],
+                    "INSERT INTO entries (kind, text, hash, created_at, used_at, html) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                    params![kind, text, &hash[..], now, html],
                 )?;
             }
             Captured::Image(image) => {
@@ -103,15 +115,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
     }
 
-    /// The content to put back on the clipboard.
+    /// The content to put back on the clipboard, with its formatting.
     pub fn content(&self, id: i64) -> Result<Option<Captured>> {
-        let row: Option<(i64, String, Option<Vec<u8>>)> = self
+        let row: Option<ContentRow> = self
             .db
-            .query_row("SELECT kind, text, png FROM entries WHERE id = ?1", [id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            .query_row("SELECT kind, text, png, html FROM entries WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()?;
-        let Some((kind, text, png)) = row else { return Ok(None) };
+        let Some((kind, text, png, html)) = row else { return Ok(None) };
+        if let (Some(EntryKind::Text | EntryKind::Color), Some(html)) = (EntryKind::from_code(kind), html) {
+            return Ok(Some(Captured::Rich { text, html }));
+        }
         match (EntryKind::from_code(kind), png) {
             (Some(EntryKind::Image), Some(png)) => {
                 let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)?.to_rgba8();
@@ -145,10 +160,11 @@ impl Store {
         Ok(())
     }
 
-    /// Sets or, with `None` or blank text, clears the label. The copied
-    /// content itself never changes.
+    /// Sets or, with `None` or blank text, clears the label. Labels longer
+    /// than [`clipcraft_core::MAX_LABEL_CHARS`] are cut. The copied content
+    /// itself never changes.
     pub fn set_label(&self, id: i64, label: Option<&str>) -> Result<()> {
-        let label = label.map(str::trim).filter(|l| !l.is_empty());
+        let label = label.map(|l| limit_label(l.trim()).trim_end()).filter(|l| !l.is_empty());
         self.db.execute("UPDATE entries SET label = ?2 WHERE id = ?1", params![id, label])?;
         Ok(())
     }
@@ -185,6 +201,20 @@ impl Store {
     }
 }
 
+/// Kind, text, PNG and HTML of one entry.
+type ContentRow = (i64, String, Option<Vec<u8>>, Option<String>);
+
+/// Brings a history file from an older ClipCraft up to [`SCHEMA_VERSION`]
+/// without touching its entries.
+fn migrate(db: &Connection) -> Result<()> {
+    let has_html = db.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'html'")?.exists([])?;
+    if !has_html {
+        db.execute_batch("ALTER TABLE entries ADD COLUMN html TEXT")?;
+    }
+    db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Entry>> {
     let Some(kind) = EntryKind::from_code(row.get(1)?) else { return Ok(None) };
     let width: Option<u32> = row.get(7)?;
@@ -203,6 +233,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Entry>> {
         created_at: row.get(5)?,
         used_at: row.get(6)?,
         image,
+        rich: row.get(10)?,
     }))
 }
 
@@ -313,6 +344,56 @@ mod tests {
         assert_eq!(left, ["c", "b", "keep"]);
         assert_eq!(store.clear_unpinned().unwrap(), 2);
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn formatted_text_keeps_its_html_until_copied_plain() {
+        let store = Store::open_in_memory().unwrap();
+        let rich = Captured::Rich { text: "bold".into(), html: "<b>bold</b>".into() };
+        let id = store.record(&rich, 1).unwrap();
+        assert!(store.list().unwrap()[0].rich);
+        assert_eq!(store.content(id).unwrap(), Some(rich.clone()));
+        assert_eq!(store.record(&text("bold"), 2).unwrap(), id);
+        assert!(!store.list().unwrap()[0].rich);
+        assert_eq!(store.content(id).unwrap(), Some(text("bold")));
+        store.record(&rich, 3).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.content(id).unwrap(), Some(rich));
+    }
+
+    #[test]
+    fn long_labels_are_cut() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.record(&text("x"), 1).unwrap();
+        store.set_label(id, Some(&"a".repeat(500))).unwrap();
+        assert_eq!(store.list().unwrap()[0].label.as_deref().map(str::len), Some(clipcraft_core::MAX_LABEL_CHARS));
+    }
+
+    #[test]
+    fn opens_a_version_one_history() {
+        let dir = std::env::temp_dir().join(format!("clipcraft-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite3");
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE entries (id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, text TEXT NOT NULL, label TEXT,
+                 pinned INTEGER NOT NULL DEFAULT 0, hash BLOB NOT NULL UNIQUE, created_at INTEGER NOT NULL,
+                 used_at INTEGER NOT NULL, width INTEGER, height INTEGER, png BLOB, thumb BLOB);
+                 INSERT INTO entries (kind, text, label, pinned, hash, created_at, used_at)
+                 VALUES (0, 'old', 'Old label', 1, x'00', 1, 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let entry = &store.list().unwrap()[0];
+        assert_eq!((entry.text.as_str(), entry.label.as_deref(), entry.pinned, entry.rich), ("old", Some("Old label"), true, false));
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, 2);
+        drop(store);
+        assert!(Store::open(&path).is_ok(), "migrating twice is harmless");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
