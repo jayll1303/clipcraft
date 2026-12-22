@@ -42,7 +42,7 @@ edited.
 | Honour "keep out of history" markers | already | `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory = 0` |
 | Image thumbnails | already | |
 | Light or dark panel | excluded | Theme work (ClipCraft has nine themes) |
-| Open with Win+V | not portable | Windows reserves Win+V; ClipCraft uses Ctrl+Alt+V (`CLIPCRAFT_HOTKEY`) |
+| Open with Win+V | ported (opt-in) | Settings › Open ClipCraft with Win+V takes Win+V with a keyboard hook while ClipCraft runs; off by default, Ctrl+Alt+V (`CLIPCRAFT_HOTKEY`) always works |
 | Open at the text caret | not portable for now | Reading the caret needs Win32 calls the workspace's `unsafe_code = "forbid"` rule rules out; ClipCraft opens at the pointer |
 | Sync across devices | not portable | Microsoft account cloud service |
 | Emoji, GIF, Kaomoji, Symbols tabs | not portable | Not clipboard history; GIF search needs Microsoft's online service |

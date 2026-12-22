@@ -13,6 +13,7 @@ clipcraft-core = { path = "crates/clipcraft-core" }
 clipcraft-storage = { path = "crates/clipcraft-storage" }
 clipcraft-platform = { path = "crates/clipcraft-platform" }
 clipcraft-ui = { path = "crates/clipcraft-ui" }
+clipcraft-win-v = { path = "crates/clipcraft-win-v" }
 
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 blake3 = "1.8"
@@ -27,6 +28,7 @@ log = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
 tray-icon = "0.28"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,23 @@
+[package]
+name = "clipcraft-win-v"
+description = "Lets ClipCraft open with Win+V instead of Windows' clipboard panel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+# The workspace lints, except that `unsafe_code` is denied instead of
+# forbidden: the keyboard hook module needs Win32 calls and allows it there
+# alone.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"

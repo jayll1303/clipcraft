@@ -59,6 +59,7 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 |---|---|
 | `Ctrl+Alt+V` | Show or hide the window (set `CLIPCRAFT_HOTKEY`, e.g. `ctrl+shift+KeyV`) |
 | `Ctrl+Alt+Shift+V` | Show the window on the Pinned tab (set `CLIPCRAFT_PINNED_HOTKEY`) |
+| `Win+V` | Show or hide the window, once Settings › Open ClipCraft with Win+V is on |
 | Type, `Ctrl+F` | Search text and labels |
 | `↑` `↓` (`←` `→` in card themes), `Enter` | Select, paste |
 | `Shift+Enter` | Paste formatted text as plain text |
@@ -95,6 +96,7 @@ The window's ⋯ menu › Settings changes the rest, saved at once in the
 
 | Setting | Default | Effect |
 |---|---|---|
+| Open ClipCraft with Win+V | off | Win+V opens ClipCraft instead of Windows' clipboard panel; see below |
 | Quick-paste with Alt+1 to Alt+9 | on | Off hides the hints and the shortcuts |
 | Keep Chrome and Edge copies marked not for history | off | Keeps Incognito and InPrivate copies; password-manager exclusions still apply |
 | Text lines, at least / at most | 1 / 1 | Lines each text entry reserves and wraps to in list themes |
@@ -102,6 +104,15 @@ The window's ⋯ menu › Settings changes the rest, saved at once in the
 | Content size | 100 % | Scales everything in the window |
 
 The window's size is kept too; switching theme starts from the theme's size.
+
+**Win+V.** Windows keeps Win+V for itself, so ClipCraft takes it with a
+low-level keyboard hook while the setting is on: V pressed with the Windows key
+never reaches Windows, and ClipCraft opens when the Windows key goes up.
+Win+Shift+V and other combinations still go to Windows. Nothing in Windows is
+changed and no administrator rights are needed: Windows' own panel comes back
+as soon as the setting is off or ClipCraft quits or crashes. Windows does not
+pass keys to the hook while an app running as administrator has focus, so
+Win+V opens Windows' panel there.
 
 ## Privacy
 

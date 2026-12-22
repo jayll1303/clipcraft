@@ -728,6 +728,11 @@ fn window_menu(ui: &mut Ui, theme: ThemeId, settings: Settings, paused: bool, ac
 fn settings_menu(ui: &mut Ui, settings: Settings, actions: &mut Vec<PanelAction>) {
     ui.set_min_width(300.0);
     let mut next = settings;
+    ui.checkbox(&mut next.win_v, "Open ClipCraft with Win+V")
+        .on_hover_text(
+            "Win+V opens ClipCraft instead of Windows' clipboard panel while ClipCraft runs. \
+             Nothing in Windows is changed: Windows' panel comes back when this is off or ClipCraft quits.",
+        );
     ui.checkbox(&mut next.quick_paste, "Quick-paste with Alt+1 to Alt+9");
     ui.checkbox(&mut next.include_browser_private, "Keep Chrome and Edge copies marked not for history")
         .on_hover_text(

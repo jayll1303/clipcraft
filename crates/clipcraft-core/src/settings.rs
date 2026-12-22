@@ -28,6 +28,9 @@ pub struct Settings {
     /// Keep Chrome and Edge copies that are marked only as "not for
     /// clipboard history", such as copies from private windows.
     pub include_browser_private: bool,
+    /// Win+V opens ClipCraft instead of Windows' clipboard panel while
+    /// ClipCraft runs.
+    pub win_v: bool,
     /// The window's size in points when it was last hidden; `None` uses the
     /// theme's size.
     pub window_size: Option<(f32, f32)>,
@@ -43,6 +46,7 @@ impl Default for Settings {
             max_visible_items: 0,
             content_scale: 100,
             include_browser_private: false,
+            win_v: false,
             window_size: None,
         }
     }
@@ -66,6 +70,7 @@ impl Settings {
                 "max_visible_items" => set(&mut settings.max_visible_items, value.parse().ok()),
                 "content_scale" => set(&mut settings.content_scale, value.parse().ok()),
                 "include_browser_private" => set(&mut settings.include_browser_private, parse_bool(value)),
+                "win_v" => set(&mut settings.win_v, parse_bool(value)),
                 "window_width" => width = value.parse::<f32>().ok(),
                 "window_height" => height = value.parse::<f32>().ok(),
                 _ => {}
@@ -79,7 +84,7 @@ impl Settings {
     pub fn to_text(&self) -> String {
         let mut text = format!(
             "quick_paste = {}\nmin_text_lines = {}\nmax_text_lines = {}\nmin_visible_items = {}\n\
-             max_visible_items = {}\ncontent_scale = {}\ninclude_browser_private = {}\n",
+             max_visible_items = {}\ncontent_scale = {}\ninclude_browser_private = {}\nwin_v = {}\n",
             self.quick_paste,
             self.min_text_lines,
             self.max_text_lines,
@@ -87,6 +92,7 @@ impl Settings {
             self.max_visible_items,
             self.content_scale,
             self.include_browser_private,
+            self.win_v,
         );
         if let Some((width, height)) = self.window_size {
             text.push_str(&format!("window_width = {width:.0}\nwindow_height = {height:.0}\n"));
@@ -145,6 +151,7 @@ mod tests {
             max_visible_items: 8,
             content_scale: 125,
             include_browser_private: true,
+            win_v: true,
             window_size: Some((640.0, 720.0)),
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
