@@ -81,7 +81,8 @@ row of tall cards. Pick one from the tray menu, the window's ⋯ menu or a
 right-click on an empty part of the window. The choice is kept in a `theme` file
 next to the history.
 
-Closing the window hides it; quit from the tray menu.
+Closing the window hides it; quit from the tray menu. The window's ⋯ menu ends
+with the version, which is also in the file properties of `clipcraft.exe`.
 
 ## Configuration
 
