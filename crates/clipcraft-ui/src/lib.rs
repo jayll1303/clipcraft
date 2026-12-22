@@ -703,6 +703,9 @@ fn theme_menu(ui: &mut Ui, current: ThemeId, actions: &mut Vec<PanelAction>) {
     }
 }
 
+/// The app's name and version; every crate shares the workspace's version.
+const VERSION: &str = concat!("ClipCraft ", env!("CARGO_PKG_VERSION"));
+
 fn window_menu(ui: &mut Ui, theme: ThemeId, settings: Settings, paused: bool, actions: &mut Vec<PanelAction>) {
     ui.set_min_width(190.0);
     let pause = if paused { "Resume capture" } else { "Pause capture" };
@@ -721,6 +724,8 @@ fn window_menu(ui: &mut Ui, theme: ThemeId, settings: Settings, paused: bool, ac
     if ui.button("Quit ClipCraft").clicked() {
         actions.push(PanelAction::Quit);
     }
+    ui.separator();
+    ui.weak(VERSION);
 }
 
 /// The settings the Win+V Panel Tweaks mod offers, as far as they apply to
@@ -884,7 +889,20 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_window_height;
+    use egui::{Context, RawInput, Shape};
+
+    use super::{Settings, ThemeId, fit_window_height, window_menu};
+
+    #[test]
+    fn window_menu_shows_the_version() {
+        let mut output = Context::default().run_ui(RawInput::default(), |ui| {
+            window_menu(ui, ThemeId::default(), Settings::default(), false, &mut Vec::new());
+        });
+        let version = format!("ClipCraft {}", env!("CARGO_PKG_VERSION"));
+        let shown = output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == version));
+        output.textures_delta.clear();
+        assert!(shown);
+    }
 
     #[test]
     fn fitting_resizes_by_the_missing_list_height_within_limits() {

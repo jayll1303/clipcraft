@@ -36,6 +36,10 @@ const DEFAULT_PINNED_HOTKEY: &str = "ctrl+alt+shift+KeyV";
 /// Time for the previous app to take focus back before Ctrl+V is pressed.
 const PASTE_DELAY: Duration = Duration::from_millis(120);
 
+/// Where a window that starts hidden waits, off every screen, so that nothing
+/// flashes when it is first restored.
+const PARKED_POSITION: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
+
 /// Everything that reaches the app from other threads and the OS.
 pub enum AppEvent {
     Captured(Captured),
@@ -85,7 +89,7 @@ fn main() -> eframe::Result {
     let settings = load_settings(&dir);
     let (theme_size, min_size) = theme.window_size();
     let size = settings.window_size.map_or(theme_size, |(w, h)| egui::vec2(w, h).max(min_size));
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("ClipCraft")
         .with_inner_size(size)
         .with_min_inner_size(min_size)
@@ -95,12 +99,16 @@ fn main() -> eframe::Result {
         .with_always_on_top()
         .with_visible(!start_hidden)
         .with_icon(Arc::new(app_icon::icon_data()));
+    if start_hidden && cfg!(windows) {
+        viewport = viewport.with_position(PARKED_POSITION);
+    }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
 
     eframe::run_native(
         "ClipCraft",
         options,
         Box::new(move |cc| {
+            let parked = if start_hidden { park(cc) } else { Parked::No };
             clipcraft_ui::install_theme(&cc.egui_ctx);
             let (sender, receiver) = channel();
             let events = EventSender { sender, ctx: cc.egui_ctx.clone() };
@@ -154,10 +162,36 @@ fn main() -> eframe::Result {
                 dir,
                 theme,
                 settings,
+                parked,
             };
             Ok(Box::new(ClipCraft::new(&cc.egui_ctx, parts, !start_hidden)))
         }),
     )
+}
+
+/// A window that starts hidden and has not been opened yet.
+///
+/// eframe shows every window once it has painted its first frame, even one
+/// created invisible. It paints no frame for a minimized window, so the window
+/// waits minimized as well as hidden. A minimized window can be neither moved
+/// nor resized, so the first opening restores it off screen, lets it paint
+/// there and only then moves it to the pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parked {
+    /// Opened before, or not started hidden.
+    No,
+    /// Hidden and minimized.
+    Waiting,
+    /// Restored off screen, painting its first frame.
+    Restored,
+}
+
+/// Parks the window before eframe paints it. Only Windows, the tested
+/// platform, is known to support this.
+fn park(cc: &eframe::CreationContext<'_>) -> Parked {
+    let Some(window) = cc.winit_window().filter(|_| cfg!(windows)) else { return Parked::No };
+    window.set_minimized(true);
+    Parked::Waiting
 }
 
 fn data_dir() -> Option<PathBuf> {
@@ -261,6 +295,7 @@ struct Parts {
     dir: PathBuf,
     theme: ThemeId,
     settings: Settings,
+    parked: Parked,
 }
 
 struct ClipCraft {
@@ -282,6 +317,7 @@ struct ClipCraft {
     entries: Vec<Entry>,
     retention: Retention,
     visible: bool,
+    parked: Parked,
     /// Whether the window had focus in the previous frame, to hide it when
     /// the user clicks away like the Win+V panel does.
     was_focused: bool,
@@ -308,6 +344,7 @@ impl ClipCraft {
             entries: Vec::new(),
             retention: Retention::default(),
             visible,
+            parked: parts.parked,
             was_focused: false,
             pending_paste: None,
             quitting: false,
@@ -353,6 +390,27 @@ impl ClipCraft {
         self.reload();
         self.visible = true;
         self.was_focused = false;
+        if self.parked == Parked::Waiting {
+            self.restore_off_screen(ctx);
+        } else {
+            self.place(ctx);
+        }
+    }
+
+    /// First step of opening a parked window; `logic` places it one frame later.
+    fn restore_off_screen(&mut self, ctx: &egui::Context) {
+        self.parked = Parked::Restored;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        // The theme may have changed while the window could not be resized.
+        let (theme_size, min_size) = self.panel.theme().window_size();
+        let size = self.panel.settings().window_size.map_or(theme_size, |(w, h)| egui::vec2(w, h).max(min_size));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size / ctx.zoom_factor()));
+        ctx.request_repaint();
+    }
+
+    /// Moves the window next to the pointer, shows it and gives it focus.
+    fn place(&self, ctx: &egui::Context) {
         if let Some((x, y)) = cursor_position() {
             let preferred = self.panel.theme().window_size().0;
             let zoom = ctx.zoom_factor();
@@ -537,7 +595,25 @@ impl eframe::App for ClipCraft {
         [0.0; 4]
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.parked == Parked::Restored {
+            self.parked = Parked::No;
+            if self.visible {
+                if cursor_position().is_none() {
+                    // Nothing to open next to, but not off screen either.
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(100.0, 100.0)));
+                }
+                self.place(ctx);
+                // Restoring makes the window think it has focus even if another
+                // app keeps it, and eframe then skips `ViewportCommand::Focus`.
+                if let Some(window) = frame.winit_window() {
+                    window.focus_window();
+                }
+            } else {
+                // Hidden again at once: eframe still shows the first frame.
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+        }
         while let Ok(event) = self.events.try_recv() {
             self.handle_event(ctx, event);
         }
@@ -590,9 +666,82 @@ impl eframe::App for ClipCraft {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{pos2, vec2};
+    use std::sync::mpsc::channel;
 
-    use super::{position_near, pretty_shortcut};
+    use clipcraft_core::{Settings, Tab};
+    use clipcraft_platform::SystemClipboard;
+    use clipcraft_storage::Store;
+    use clipcraft_ui::ThemeId;
+    use clipcraft_win_v::WinV;
+    use eframe::App;
+    use eframe::egui::{Context, RawInput, ViewportCommand, ViewportId, pos2, vec2};
+
+    use super::{AppEvent, ClipCraft, Parked, Parts, instance, position_near, pretty_shortcut};
+
+    /// The window commands of one frame that first receives `events`. No
+    /// window exists; the commands are what eframe would carry out.
+    fn frame(app: &mut ClipCraft, ctx: &Context, events: Vec<AppEvent>) -> Vec<ViewportCommand> {
+        let (sender, receiver) = channel();
+        events.into_iter().for_each(|event| sender.send(event).unwrap());
+        app.events = receiver;
+        let mut output =
+            ctx.run_logic(&RawInput::default(), |ctx| app.logic(ctx, &mut eframe::Frame::_new_kittest()));
+        output.viewport_commands.remove(&ViewportId::ROOT).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_window_started_hidden_is_restored_off_screen_before_it_is_placed() {
+        let dir = std::env::temp_dir().join(format!("clipcraft-parked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Context::default();
+        let (sender, events) = channel();
+        let sender = super::EventSender { sender, ctx: ctx.clone() };
+        let settings = Settings { window_size: Some((600.0, 700.0)), ..Settings::default() };
+        let parts = Parts {
+            store: Store::open_in_memory().unwrap(),
+            clipboard: SystemClipboard::new(),
+            events,
+            tray: None,
+            hotkeys: None,
+            hotkey_status: None,
+            shortcut: None,
+            win_v: WinV::new(|| {}),
+            instance: instance::claim(&dir).unwrap().unwrap().serve(sender),
+            dir: dir.clone(),
+            theme: ThemeId::default(),
+            settings,
+            parked: Parked::Waiting,
+        };
+        let mut app = ClipCraft::new(&ctx, parts, false);
+        let show = ViewportCommand::Visible(true);
+        let moves = |commands: &[ViewportCommand]| {
+            commands.iter().any(|command| matches!(command, ViewportCommand::OuterPosition(_)))
+        };
+
+        assert!(!frame(&mut app, &ctx, vec![]).contains(&show), "stays hidden until opened");
+
+        let restored = frame(&mut app, &ctx, vec![AppEvent::ToggleWindow(Tab::All)]);
+        assert!(restored.contains(&show) && restored.contains(&ViewportCommand::Minimized(false)));
+        assert!(restored.contains(&ViewportCommand::InnerSize(vec2(600.0, 700.0))), "keeps the saved size");
+        assert!(!moves(&restored), "paints off screen first");
+
+        let placed = frame(&mut app, &ctx, vec![]);
+        assert!(moves(&placed) && placed.contains(&ViewportCommand::Focus));
+
+        let hidden = frame(&mut app, &ctx, vec![AppEvent::ToggleWindow(Tab::All)]);
+        assert!(hidden.contains(&ViewportCommand::Visible(false)));
+
+        let shown_again = frame(&mut app, &ctx, vec![AppEvent::ShowWindow]);
+        assert!(moves(&shown_again) && shown_again.contains(&show), "opens in one step from now on");
+
+        app.visible = false;
+        app.parked = Parked::Waiting;
+        let toggle = || AppEvent::ToggleWindow(Tab::All);
+        frame(&mut app, &ctx, vec![toggle(), toggle()]);
+        assert_eq!(frame(&mut app, &ctx, vec![]), [ViewportCommand::Visible(false)], "hidden before it was placed");
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn shortcuts_read_like_windows() {
