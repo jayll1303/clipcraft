@@ -12,7 +12,7 @@ mod widgets;
 
 use std::collections::HashSet;
 
-use clipcraft_core::{Entry, MAX_LABEL_CHARS, Settings, Tab, filter_entries};
+use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, Settings, Tab, filter_entries};
 use egui::{
     Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -35,6 +35,8 @@ pub enum PanelAction {
     Paste(i64),
     /// Paste formatted text without its formatting.
     PasteAsText(i64),
+    /// Paste a colour written in the given format.
+    PasteAsColor(i64, ColorFormat),
     TogglePin(i64),
     SetLabel(i64, String),
     Delete(i64),
@@ -788,11 +790,20 @@ pub(crate) struct EntryMenu<'m> {
 
 pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
     ui.set_min_width(170.0);
+    // Tight rows, so the longest menu still fits the lowest window (Shelf).
+    ui.spacing_mut().item_spacing.y = 4.0;
     if ui.add(Button::new("Paste").shortcut_text("Enter")).clicked() {
         menu.actions.push(PanelAction::Paste(entry.id));
     }
     if entry.rich && ui.add(Button::new("Paste as text").shortcut_text("Shift+Enter")).clicked() {
         menu.actions.push(PanelAction::PasteAsText(entry.id));
+    }
+    if entry.color().is_some() {
+        for format in ColorFormat::ALL {
+            if ui.button(format!("Paste as {}", format.name())).clicked() {
+                menu.actions.push(PanelAction::PasteAsColor(entry.id, format));
+            }
+        }
     }
     let pin = if entry.pinned { "Unpin" } else { "Pin" };
     if ui.add(Button::new(pin).shortcut_text("Ctrl+P")).clicked() {
@@ -889,9 +900,145 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Context, RawInput, Shape};
+    use clipcraft_core::{Captured, ColorFormat, Entry};
+    use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
-    use super::{Settings, ThemeId, fit_window_height, window_menu};
+    use super::{HistoryPanel, PanelAction, Settings, ThemeId, fit_window_height, install_theme, window_menu};
+
+    fn entry(text: &str) -> Entry {
+        Entry {
+            id: 7,
+            kind: Captured::Text(text.to_owned()).kind(),
+            text: text.to_owned(),
+            label: None,
+            pinned: false,
+            created_at: 0,
+            used_at: 0,
+            image: None,
+            rich: false,
+        }
+    }
+
+    /// A panel drawn without a window, at its theme's smallest size.
+    struct Headless {
+        ctx: Context,
+        panel: HistoryPanel,
+        entries: Vec<Entry>,
+        screen: Rect,
+        time: f64,
+    }
+
+    impl Headless {
+        fn new(theme: ThemeId, entry: Entry) -> Headless {
+            let ctx = Context::default();
+            install_theme(&ctx);
+            let mut panel = HistoryPanel::default();
+            panel.set_theme(&ctx, theme);
+            let screen = Rect::from_min_size(Pos2::ZERO, theme.window_size().1);
+            let mut headless = Headless { ctx, panel, entries: vec![entry], screen, time: 0.0 };
+            // Popups and scroll areas need a few frames to settle.
+            headless.frames(vec![]);
+            headless
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> (Vec<PanelAction>, Vec<(String, Rect)>) {
+            self.time += 0.2;
+            let input =
+                RawInput { screen_rect: Some(self.screen), time: Some(self.time), events, ..RawInput::default() };
+            let mut actions = Vec::new();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                actions.extend(self.panel.show(ui, &self.entries, false, &mut |_, _| None));
+            });
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            });
+            (actions, texts.collect())
+        }
+
+        /// Sends `events`, then draws until nothing moves; returns every
+        /// action and the texts on screen at the end.
+        fn frames(&mut self, events: Vec<Event>) -> (Vec<PanelAction>, Vec<(String, Rect)>) {
+            let (mut actions, _) = self.frame(events);
+            for _ in 0..3 {
+                actions.extend(self.frame(vec![]).0);
+            }
+            let (last, texts) = self.frame(vec![]);
+            actions.extend(last);
+            (actions, texts)
+        }
+
+        fn click(&mut self, pos: Pos2, button: PointerButton) -> (Vec<PanelAction>, Vec<(String, Rect)>) {
+            let press = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            let (mut actions, _) = self.frame(vec![press(true)]);
+            let (after, texts) = self.frames(vec![press(false)]);
+            actions.extend(after);
+            (actions, texts)
+        }
+
+        /// Right-clicks the entry; returns the texts on screen, those of the
+        /// menu first.
+        fn open_menu(&mut self, title: &str) -> Vec<(String, Rect)> {
+            let (_, texts) = self.frames(vec![]);
+            let (_, mut texts) = self.click(find(&texts, title).center(), PointerButton::Secondary);
+            texts.reverse();
+            texts
+        }
+    }
+
+    fn find(texts: &[(String, Rect)], wanted: &str) -> Rect {
+        let found = texts.iter().find(|(text, _)| text == wanted);
+        found.unwrap_or_else(|| panic!("{wanted:?} is not among {texts:?}")).1
+    }
+
+    #[test]
+    fn every_theme_offers_a_colour_in_each_format() {
+        for theme in ThemeId::ALL {
+            for format in ColorFormat::ALL {
+                // Every optional row of the menu shows, so it is at its tallest.
+                let color = Entry { label: Some("Brand".into()), rich: true, ..entry("#FF684280") };
+                let mut headless = Headless::new(theme, color);
+                let menu = headless.open_menu("Brand");
+                let screen = headless.screen;
+                for item in ["Paste", "Paste as text", "Paste as HEX", "Paste as RGB", "Paste as HSL", "Delete"] {
+                    assert!(screen.contains_rect(find(&menu, item)), "{theme:?}: {item} is cut off");
+                }
+                let item = find(&menu, &format!("Paste as {}", format.name()));
+                let (actions, _) = headless.click(item.center(), PointerButton::Primary);
+                assert_eq!(actions, [PanelAction::PasteAsColor(7, format)], "{theme:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_colours_offer_colour_formats() {
+        let menu = Headless::new(ThemeId::default(), entry("hello")).open_menu("hello");
+        find(&menu, "Paste");
+        assert!(!menu.iter().any(|(text, _)| text.starts_with("Paste as")));
+    }
+
+    #[test]
+    fn enter_click_and_quick_keys_paste_a_colour_as_copied() {
+        for theme in ThemeId::ALL {
+            let mut headless = Headless::new(theme, entry("#FF6842"));
+            let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            for event in [key(Key::Enter, Modifiers::NONE), key(Key::Num1, Modifiers::ALT)] {
+                assert_eq!(headless.frames(vec![event]).0, [PanelAction::Paste(7)], "{theme:?}");
+            }
+            let (_, texts) = headless.frames(vec![]);
+            let row = find(&texts, "#FF6842").center();
+            let (mut actions, _) = headless.click(row, PointerButton::Primary);
+            // Studio selects on a click and pastes with its button.
+            if theme == ThemeId::Studio {
+                assert_eq!(actions, []);
+                let button = texts.iter().find(|(text, _)| text.starts_with("Paste") && text != "Paste");
+                actions = headless.click(button.unwrap().1.center(), PointerButton::Primary).0;
+            }
+            assert_eq!(actions, [PanelAction::Paste(7)], "{theme:?}");
+        }
+    }
 
     #[test]
     fn window_menu_shows_the_version() {

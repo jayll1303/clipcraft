@@ -20,7 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clipcraft_core::{Captured, Entry, Retention, Settings, Tab};
+use clipcraft_core::{Captured, Entry, PasteAs, Retention, Settings, Tab};
 use clipcraft_platform::{SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
@@ -322,9 +322,8 @@ struct ClipCraft {
     /// the user clicks away like the Win+V panel does.
     was_focused: bool,
     /// Entry to paste once every modifier key is up, so Alt+1 does not
-    /// arrive in the target app as Ctrl+Alt+V; `true` pastes it as plain
-    /// text.
-    pending_paste: Option<(i64, bool)>,
+    /// arrive in the target app as Ctrl+Alt+V.
+    pending_paste: Option<(i64, PasteAs)>,
     quitting: bool,
 }
 
@@ -526,11 +525,15 @@ impl ClipCraft {
     fn handle_action(&mut self, ctx: &egui::Context, action: PanelAction) {
         let result = match action {
             PanelAction::Paste(id) => {
-                self.pending_paste = Some((id, false));
+                self.pending_paste = Some((id, PasteAs::Original));
                 Ok(())
             }
             PanelAction::PasteAsText(id) => {
-                self.pending_paste = Some((id, true));
+                self.pending_paste = Some((id, PasteAs::PlainText));
+                Ok(())
+            }
+            PanelAction::PasteAsColor(id, format) => {
+                self.pending_paste = Some((id, PasteAs::Color(format)));
                 Ok(())
             }
             PanelAction::SetSettings(settings) => {
@@ -566,13 +569,12 @@ impl ClipCraft {
         }
     }
 
-    /// Puts the entry on the clipboard, without formatting if `plain`, hides
-    /// the window and presses Ctrl+V in the app that gets focus back.
-    fn paste(&mut self, ctx: &egui::Context, id: i64, plain: bool) {
+    /// Puts the entry on the clipboard as `paste_as`, hides the window and
+    /// presses Ctrl+V in the app that gets focus back.
+    fn paste(&mut self, ctx: &egui::Context, id: i64, paste_as: PasteAs) {
         let content = self.store.content(id);
         let Some(Some(content)) = self.report("Could not load entry", content) else { return };
-        let content = if plain { content.into_plain() } else { content };
-        let written = self.clipboard.write(&content);
+        let written = self.clipboard.write(&content.into_pasted(paste_as));
         if self.report("Could not write clipboard", written).is_none() {
             return;
         }
@@ -621,12 +623,12 @@ impl eframe::App for ClipCraft {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide(ctx);
         }
-        if let Some((id, plain)) = self.pending_paste {
+        if let Some((id, paste_as)) = self.pending_paste {
             if ctx.input(|i| i.modifiers.any()) {
                 ctx.request_repaint_after(Duration::from_millis(16));
             } else {
                 self.pending_paste = None;
-                self.paste(ctx, id, plain);
+                self.paste(ctx, id, paste_as);
             }
         }
         // Ctrl+Plus, Ctrl+Minus and Ctrl+0 change egui's zoom; keep it.
@@ -668,10 +670,10 @@ impl eframe::App for ClipCraft {
 mod tests {
     use std::sync::mpsc::channel;
 
-    use clipcraft_core::{Settings, Tab};
+    use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Tab};
     use clipcraft_platform::SystemClipboard;
     use clipcraft_storage::Store;
-    use clipcraft_ui::ThemeId;
+    use clipcraft_ui::{PanelAction, ThemeId};
     use clipcraft_win_v::WinV;
     use eframe::App;
     use eframe::egui::{Context, RawInput, ViewportCommand, ViewportId, pos2, vec2};
@@ -689,11 +691,11 @@ mod tests {
         output.viewport_commands.remove(&ViewportId::ROOT).unwrap_or_default()
     }
 
-    #[test]
-    fn a_window_started_hidden_is_restored_off_screen_before_it_is_placed() {
-        let dir = std::env::temp_dir().join(format!("clipcraft-parked-{}", std::process::id()));
+    /// An app without a window, tray or shortcuts, waiting hidden; returns
+    /// its folder too.
+    fn hidden_app(ctx: &Context, name: &str) -> (ClipCraft, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("clipcraft-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let ctx = Context::default();
         let (sender, events) = channel();
         let sender = super::EventSender { sender, ctx: ctx.clone() };
         let settings = Settings { window_size: Some((600.0, 700.0)), ..Settings::default() };
@@ -712,7 +714,32 @@ mod tests {
             settings,
             parked: Parked::Waiting,
         };
-        let mut app = ClipCraft::new(&ctx, parts, false);
+        (ClipCraft::new(ctx, parts, false), dir)
+    }
+
+    #[test]
+    fn choosing_how_to_paste_waits_for_the_keys_and_keeps_the_history() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "paste-as");
+        let id = app.store.record(&Captured::Text("#ff6842".into()), 1).unwrap();
+        let before = app.store.list().unwrap();
+        for (action, paste_as) in [
+            (PanelAction::Paste(id), PasteAs::Original),
+            (PanelAction::PasteAsText(id), PasteAs::PlainText),
+            (PanelAction::PasteAsColor(id, ColorFormat::Hsl), PasteAs::Color(ColorFormat::Hsl)),
+        ] {
+            app.handle_action(&ctx, action);
+            assert_eq!(app.pending_paste, Some((id, paste_as)));
+            assert_eq!(app.store.list().unwrap(), before);
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_window_started_hidden_is_restored_off_screen_before_it_is_placed() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "parked");
         let show = ViewportCommand::Visible(true);
         let moves = |commands: &[ViewportCommand]| {
             commands.iter().any(|command| matches!(command, ViewportCommand::OuterPosition(_)))

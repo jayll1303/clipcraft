@@ -13,7 +13,39 @@ pub struct Rgba {
     pub a: u8,
 }
 
+/// A notation a colour can be written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorFormat {
+    Hex,
+    Rgb,
+    Hsl,
+}
+
+impl ColorFormat {
+    pub const ALL: [ColorFormat; 3] = [ColorFormat::Hex, ColorFormat::Rgb, ColorFormat::Hsl];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ColorFormat::Hex => "HEX",
+            ColorFormat::Rgb => "RGB",
+            ColorFormat::Hsl => "HSL",
+        }
+    }
+}
+
+/// Every notation reads back as exactly the same colour, alpha included.
+/// Hex digits are upper case and function names lower case. The functions use
+/// the comma syntax, which older tools read too, and turn into `rgba()` and
+/// `hsla()` for a colour that is not opaque.
 impl Rgba {
+    pub fn to_format(self, format: ColorFormat) -> String {
+        match format {
+            ColorFormat::Hex => self.to_hex(),
+            ColorFormat::Rgb => self.to_rgb_string(),
+            ColorFormat::Hsl => self.to_hsl_string(),
+        }
+    }
+
     pub fn to_hex(self) -> String {
         if self.a == 255 {
             format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
@@ -23,23 +55,39 @@ impl Rgba {
     }
 
     pub fn to_rgb_string(self) -> String {
-        if self.a == 255 {
-            format!("RGB({}, {}, {})", self.r, self.g, self.b)
-        } else {
-            format!("RGBA({}, {}, {}, {})", self.r, self.g, self.b, alpha_text(self.a))
-        }
+        self.function("rgb", &format!("{}, {}, {}", self.r, self.g, self.b))
     }
 
+    /// Whole degrees and percentages, or one decimal where whole numbers
+    /// would give a slightly different colour.
     pub fn to_hsl_string(self) -> String {
         let (h, s, l) = rgb_to_hsl(self.r, self.g, self.b);
-        format!("HSL({h:.0}, {s:.0}%, {l:.0}%)")
+        let rounded = |scale: f32| {
+            let round = |value: f32| (value * scale).round() / scale;
+            (round(h), round(s), round(l))
+        };
+        let whole = rounded(1.0);
+        let same = hsl_to_rgb(whole.0, whole.1 / 100.0, whole.2 / 100.0) == (self.r, self.g, self.b);
+        let (h, s, l) = if same { whole } else { rounded(10.0) };
+        self.function("hsl", &format!("{h}, {s}%, {l}%"))
+    }
+
+    fn function(self, name: &str, channels: &str) -> String {
+        if self.a == 255 {
+            format!("{name}({channels})")
+        } else {
+            format!("{name}a({channels}, {})", alpha_text(self.a))
+        }
     }
 }
 
+/// Alpha from 0 to 1 with two decimals, or three where two would give a
+/// different alpha: 1/255 must not turn into 0, nor 254/255 into 1.
 fn alpha_text(a: u8) -> String {
     let value = f32::from(a) / 255.0;
-    let text = format!("{value:.2}");
-    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    let hundredths = (value * 100.0).round() / 100.0;
+    let same = (hundredths * 255.0).round() as u8 == a;
+    if same { hundredths } else { (value * 1000.0).round() / 1000.0 }.to_string()
 }
 
 /// Parses a whole string as a colour. Surrounding whitespace is ignored; any
@@ -173,7 +221,7 @@ fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rgba, parse};
+    use super::{ColorFormat, Rgba, parse};
 
     const ORANGE: Rgba = Rgba { r: 255, g: 104, b: 66, a: 255 };
 
@@ -218,10 +266,74 @@ mod tests {
     #[test]
     fn formats_other_notations() {
         assert_eq!(ORANGE.to_hex(), "#FF6842");
-        assert_eq!(ORANGE.to_rgb_string(), "RGB(255, 104, 66)");
-        assert_eq!(ORANGE.to_hsl_string(), "HSL(12, 100%, 63%)");
+        assert_eq!(ORANGE.to_rgb_string(), "rgb(255, 104, 66)");
+        assert_eq!(ORANGE.to_hsl_string(), "hsl(12, 100%, 63%)");
         let translucent = Rgba { a: 128, ..ORANGE };
         assert_eq!(translucent.to_hex(), "#FF684280");
-        assert_eq!(translucent.to_rgb_string(), "RGBA(255, 104, 66, 0.5)");
+        assert_eq!(translucent.to_rgb_string(), "rgba(255, 104, 66, 0.5)");
+        assert_eq!(translucent.to_hsl_string(), "hsla(12, 100%, 63%, 0.5)");
+    }
+
+    #[test]
+    fn any_notation_converts_to_every_format() {
+        for text in ["#ff6842", "rgb(255 104 66)", "RGB(255, 104, 66)", "hsl(12, 100%, 63%)"] {
+            let color = parse(text).unwrap();
+            let formats = ColorFormat::ALL.map(|format| color.to_format(format));
+            assert_eq!(formats, ["#FF6842", "rgb(255, 104, 66)", "hsl(12, 100%, 63%)"], "{text}");
+        }
+        let short = parse("#f008").unwrap();
+        let formats = ColorFormat::ALL.map(|format| short.to_format(format));
+        assert_eq!(formats, ["#FF000088", "rgba(255, 0, 0, 0.533)", "hsla(0, 100%, 50%, 0.533)"]);
+    }
+
+    #[test]
+    fn hsl_gets_a_decimal_only_where_whole_numbers_change_the_colour() {
+        let hsl = |text: &str| parse(text).unwrap().to_hsl_string();
+        assert_eq!(hsl("#000"), "hsl(0, 0%, 0%)");
+        assert_eq!(hsl("#fff"), "hsl(0, 0%, 100%)");
+        assert_eq!(hsl("#808080"), "hsl(0, 0%, 50%)");
+        assert_eq!(hsl("#010101"), "hsl(0, 0%, 0.4%)");
+        assert_eq!(hsl("#FF0001"), "hsl(359.8, 100%, 50%)");
+    }
+
+    #[test]
+    fn alpha_survives_every_format() {
+        let alpha = |a| Rgba { a, ..ORANGE }.to_rgb_string();
+        assert_eq!(alpha(0), "rgba(255, 104, 66, 0)");
+        assert_eq!(alpha(1), "rgba(255, 104, 66, 0.004)");
+        assert_eq!(alpha(254), "rgba(255, 104, 66, 0.996)");
+        for a in 0..=255 {
+            let color = Rgba { a, ..ORANGE };
+            for format in ColorFormat::ALL {
+                assert_eq!(parse(&color.to_format(format)), Some(color), "{}", color.to_format(format));
+            }
+        }
+    }
+
+    #[test]
+    fn formats_read_back_as_the_same_colour() {
+        // Steps that reach 0 and 255 and mix odd and even channel values.
+        for r in (0..=255).step_by(5) {
+            for g in (0..=255).step_by(3) {
+                for b in (0..=255).step_by(15) {
+                    let color = Rgba { r, g, b, a: 255 };
+                    for format in ColorFormat::ALL {
+                        assert_eq!(parse(&color.to_format(format)), Some(color), "{}", color.to_format(format));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "all 16.7 million colours; slow without optimisation"]
+    fn every_colour_survives_hsl() {
+        for value in 0..=0xFF_FFFFu32 {
+            let [_, r, g, b] = value.to_be_bytes();
+            let color = Rgba { r, g, b, a: 255 };
+            let hsl = color.to_hsl_string();
+            assert_eq!(parse(&hsl), Some(color), "{hsl}");
+            assert!(!hsl.starts_with("hsl(360"), "{hsl}");
+        }
     }
 }
