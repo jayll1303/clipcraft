@@ -270,6 +270,18 @@ fn key_padding(look: &Look) -> Vec2 {
     }
 }
 
+/// The size of [`paint_badge`] for a position in the paste stack.
+pub(crate) const BADGE: f32 = 22.0;
+
+/// An entry's position in the paste stack, on a disc centred at `center`.
+/// The ring keeps it apart from whatever it covers.
+pub(crate) fn paint_badge(ui: &Ui, look: &Look, center: egui::Pos2, position: usize) {
+    let text = position.to_string();
+    let size = if text.len() > 2 { 10.0 } else { 12.5 };
+    ui.painter().circle(center, BADGE / 2.0 - 1.0, look.accent, Stroke::new(2.0, look.window));
+    ui.painter().text(center, egui::Align2::CENTER_CENTER, text, look.bold(size), look.on_accent);
+}
+
 /// A small rounded label such as "Paused".
 pub(crate) fn pill(ui: &mut Ui, look: &Look, text: &str) {
     let galley = ui.painter().layout_no_wrap(text.to_owned(), look.font(12.0), look.accent);

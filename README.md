@@ -18,6 +18,8 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   text keeps its formatting and can also be pasted as plain text.
 - Pastes a copied colour as HEX, RGB or HSL from the entry's menu, whichever
   way it was copied; see [Colour formats](#colour-formats).
+- Collects several entries in a [paste stack](#paste-stack) and pastes them one
+  by one without reopening the window.
 - Search-as-you-type, an All / Pinned tab, pinning, labels and deletion. A
   label hides the entry's content until you choose Show original.
 - Quick paste with `Alt+1`–`Alt+9`, or `Enter` on the selected entry.
@@ -36,7 +38,7 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
 See [the feature inventory](plans/261222-0248-port-clipboard-mods/feature-inventory.md)
 for what came over from Win+V and Win+V Panel Tweaks and what did not.
 
-Planned: collections and smart lists, paste stack, snippets and backup/export.
+Planned: collections and smart lists, snippets and backup/export.
 
 ## Download
 
@@ -65,6 +67,9 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 | `↑` `↓` (`←` `→` in card themes), `Enter` | Select, paste |
 | `Shift+Enter` | Paste formatted text as plain text |
 | `Alt+1`–`9` | Paste that entry |
+| `Ctrl+Enter` | Add to the paste stack, or take out |
+| `Ctrl+Alt+N` | In any app, while a stack is active: paste its next entry |
+| `Ctrl+Shift+Enter` | Cancel the paste stack |
 | `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` | Content size |
 | `Ctrl+P` / `F2` / `Ctrl+Del` | Pin / label / delete |
 | `Ctrl+Tab` | Switch between All and Pinned |
@@ -94,6 +99,31 @@ choose.
   whole numbers, or one decimal where whole numbers would give a different
   colour (`#FF0001` is `hsl(359.8, 100%, 50%)`), so every format reads back as
   the same 8-bit colour.
+
+## Paste stack
+
+1. Select an entry and press `Ctrl+Enter`, or choose **Add to stack** in its
+   menu. That starts a stack. Add more the same way or with `Ctrl+click`, or
+   close the window and keep copying: new copies join the end.
+2. In the target app, press `Ctrl+Alt+N` once for each entry. They are pasted in
+   the order they were added, as they were copied.
+
+- **Order.** Each queued entry shows its position; 1 is pasted next. A bar above
+  the entries shows how many are left and which is next. Its shortcut button
+  also pastes the next entry.
+- **Ending.** The stack ends after its last entry. The bar's × or
+  `Ctrl+Shift+Enter` cancels it. The entries stay in the history.
+- **Deleting** a queued entry takes it out of the stack; the ones after it move
+  up. An entry is in the stack at most once.
+- **Quitting** drops the stack. It is not saved.
+- **Shortcuts.** `Ctrl+V` is never taken over. `Ctrl+Alt+N` is taken only while a
+  stack is active, and Windows gives it back if the app crashes. If another app
+  has it, `Ctrl+Alt+Shift+N` is used, and the bar shows which one works. If both
+  are taken, the button says **Paste next**. Pasting waits until the shortcut's
+  keys are released, and extra presses are pasted one after the other.
+
+Without a stack every key and click does what it did before, `Ctrl+click`
+included. Like every paste, it does not reach apps running as administrator.
 
 ## Themes
 

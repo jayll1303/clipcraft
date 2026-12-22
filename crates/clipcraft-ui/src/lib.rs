@@ -12,7 +12,7 @@ mod widgets;
 
 use std::collections::HashSet;
 
-use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, Settings, Tab, filter_entries};
+use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, Tab, filter_entries};
 use egui::{
     Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -21,6 +21,9 @@ use egui::{
 pub use theme::{ThemeId, install as install_theme};
 use theme::{Layout, Look, TabStyle};
 use widgets::{Icon, Images, icon_button, key_hint, pill};
+
+/// What the menu item that queues an entry says beside it.
+const STACK_KEY: &str = "Ctrl+Enter";
 
 pub(crate) const QUICK_KEYS: [Key; 9] =
     [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -37,6 +40,11 @@ pub enum PanelAction {
     PasteAsText(i64),
     /// Paste a colour written in the given format.
     PasteAsColor(i64, ColorFormat),
+    /// Add the entry to the paste stack, or take it out.
+    ToggleQueued(i64),
+    /// Paste the paste stack's next entry.
+    PasteNext,
+    CancelStack,
     TogglePin(i64),
     SetLabel(i64, String),
     Delete(i64),
@@ -78,6 +86,9 @@ pub struct HistoryPanel {
     /// Labelled entries showing their original content until the panel is
     /// shown again.
     revealed: HashSet<i64>,
+    stack: PasteStack,
+    /// The shortcut that pastes the stack's next entry, while it is taken.
+    stack_shortcut: Option<String>,
 }
 
 /// What the layouts share while drawing one frame.
@@ -89,6 +100,7 @@ pub(crate) struct Shared<'a, 's> {
     pub actions: &'a mut Vec<PanelAction>,
     pub renaming: &'a mut Option<(i64, String)>,
     pub revealed: &'a mut HashSet<i64>,
+    pub stack: &'a PasteStack,
     pub selected: usize,
     pub scroll_to_selected: bool,
     /// A click selects (and a double click pastes) instead of pasting.
@@ -103,7 +115,13 @@ impl Shared<'_, '_> {
         if index == self.selected && self.scroll_to_selected {
             response.scroll_to_me(None);
         }
-        if self.select_on_click {
+        // Without a stack a Ctrl+click is an ordinary click.
+        let queueing = self.stack.is_active() && response.ctx.input(|i| i.modifiers.command);
+        if queueing {
+            if response.clicked() {
+                self.actions.push(PanelAction::ToggleQueued(entry.id));
+            }
+        } else if self.select_on_click {
             if response.clicked() {
                 self.clicked = Some(index);
             }
@@ -122,7 +140,7 @@ impl Shared<'_, '_> {
 
     /// What an entry's menu changes.
     pub fn menu(&mut self) -> EntryMenu<'_> {
-        EntryMenu { actions: self.actions, renaming: self.renaming, revealed: self.revealed }
+        EntryMenu { actions: self.actions, renaming: self.renaming, revealed: self.revealed, stack: self.stack }
     }
 
     /// Whether the entry's label hides its content.
@@ -177,6 +195,12 @@ impl HistoryPanel {
         self.shortcut = shortcut;
     }
 
+    /// Shows the paste stack and the shortcut that pastes its next entry.
+    pub fn set_stack(&mut self, stack: PasteStack, shortcut: Option<String>) {
+        self.stack = stack;
+        self.stack_shortcut = shortcut;
+    }
+
     pub fn theme(&self) -> ThemeId {
         self.theme
     }
@@ -216,6 +240,7 @@ impl HistoryPanel {
             self.header(ui, &look, paused, &mut actions);
             self.status_bar(ui, &look);
             self.rename_bar(ui, &look);
+            self.stack_bar(ui, &look, entries, &mut actions);
             let viewport = ui.available_rect_before_wrap().height();
             let fitted = if visible.is_empty() {
                 empty_state(ui, &look, &self.query, self.shortcut.as_deref());
@@ -260,6 +285,7 @@ impl HistoryPanel {
             actions,
             renaming: &mut self.renaming,
             revealed: &mut self.revealed,
+            stack: &self.stack,
             selected: self.selected,
             scroll_to_selected: self.scroll_to_selected,
             select_on_click: look.layout == Layout::Split,
@@ -334,6 +360,10 @@ impl HistoryPanel {
             self.scroll_to_selected = true;
         }
         ui.input_mut(|input| {
+            // Before Ctrl+Enter, which also matches with Shift held.
+            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter) && self.stack.is_active() {
+                actions.push(PanelAction::CancelStack);
+            }
             if input.consume_key(Modifiers::COMMAND, Key::Tab) {
                 self.tab = if self.tab == Tab::All { Tab::Pinned } else { Tab::All };
                 self.selected = 0;
@@ -359,6 +389,9 @@ impl HistoryPanel {
         });
         let Some(id) = selected else { return };
         ui.input_mut(|input| {
+            if input.consume_key(Modifiers::COMMAND, Key::Enter) {
+                actions.push(PanelAction::ToggleQueued(id));
+            }
             if input.consume_key(Modifiers::SHIFT, Key::Enter) {
                 actions.push(PanelAction::PasteAsText(id));
             }
@@ -557,6 +590,42 @@ impl HistoryPanel {
                     self.status = None;
                 }
                 ui.add(egui::Label::new(RichText::new(status).color(look.danger).font(look.font(12.5))).wrap());
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// While a paste stack is active: how many entries are left, the next
+    /// one, its shortcut (which also works as a button) and Cancel.
+    fn stack_bar(&self, ui: &mut Ui, look: &Look, entries: &[Entry], actions: &mut Vec<PanelAction>) {
+        let Some(next) = self.stack.next() else { return };
+        let title = entries.iter().find(|e| e.id == next).map_or_else(String::new, |entry| {
+            widgets::title(entry, 120, entry.label.is_some() && !self.revealed.contains(&entry.id))
+        });
+        let frame = Frame::new()
+            .fill(look.input)
+            .stroke(Stroke::new(1.0, look.accent))
+            .corner_radius(CornerRadius::same(look.search_radius.min(8)))
+            .inner_margin(Margin { left: 12, right: 4, top: 2, bottom: 2 });
+        frame.show(ui, |ui| {
+            let size = Vec2::new(ui.available_width(), 28.0);
+            ui.allocate_ui_with_layout(size, EguiLayout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let cancel = Button::new(RichText::new("×").color(look.text).font(look.font(18.0))).frame_when_inactive(false);
+                if ui.add(cancel).on_hover_text("Cancel the stack (Ctrl+Shift+Enter)").clicked() {
+                    actions.push(PanelAction::CancelStack);
+                }
+                let shortcut = RichText::new(self.stack_shortcut.as_deref().unwrap_or("Paste next"));
+                let paste = Button::new(shortcut.color(look.on_accent).font(look.font(12.5))).fill(look.accent);
+                if ui.add(paste).on_hover_text("Paste the next entry; the shortcut works in any app").clicked() {
+                    actions.push(PanelAction::PasteNext);
+                }
+                ui.with_layout(EguiLayout::left_to_right(Align::Center), |ui| {
+                    let left = RichText::new(format!("{} left", self.stack.len()));
+                    ui.label(left.color(look.text).font(look.bold(13.0)));
+                    let next = RichText::new(format!("Next: {title}")).color(look.text).font(look.font(13.0));
+                    ui.add(egui::Label::new(next).truncate().selectable(false));
+                });
             });
         });
         ui.add_space(6.0);
@@ -786,12 +855,13 @@ pub(crate) struct EntryMenu<'m> {
     pub actions: &'m mut Vec<PanelAction>,
     pub renaming: &'m mut Option<(i64, String)>,
     pub revealed: &'m mut HashSet<i64>,
+    pub stack: &'m PasteStack,
 }
 
 pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
     ui.set_min_width(170.0);
     // Tight rows, so the longest menu still fits the lowest window (Shelf).
-    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().item_spacing.y = 2.0;
     if ui.add(Button::new("Paste").shortcut_text("Enter")).clicked() {
         menu.actions.push(PanelAction::Paste(entry.id));
     }
@@ -804,6 +874,10 @@ pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
                 menu.actions.push(PanelAction::PasteAsColor(entry.id, format));
             }
         }
+    }
+    let queue = if menu.stack.position(entry.id).is_some() { "Remove from stack" } else { "Add to stack" };
+    if ui.add(Button::new(queue).shortcut_text(STACK_KEY)).clicked() {
+        menu.actions.push(PanelAction::ToggleQueued(entry.id));
     }
     let pin = if entry.pinned { "Unpin" } else { "Pin" };
     if ui.add(Button::new(pin).shortcut_text("Ctrl+P")).clicked() {
@@ -900,7 +974,7 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
 
 #[cfg(test)]
 mod tests {
-    use clipcraft_core::{Captured, ColorFormat, Entry};
+    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack};
     use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
     use super::{HistoryPanel, PanelAction, Settings, ThemeId, fit_window_height, install_theme, window_menu};
@@ -926,6 +1000,7 @@ mod tests {
         entries: Vec<Entry>,
         screen: Rect,
         time: f64,
+        modifiers: Modifiers,
     }
 
     impl Headless {
@@ -935,7 +1010,7 @@ mod tests {
             let mut panel = HistoryPanel::default();
             panel.set_theme(&ctx, theme);
             let screen = Rect::from_min_size(Pos2::ZERO, theme.window_size().1);
-            let mut headless = Headless { ctx, panel, entries: vec![entry], screen, time: 0.0 };
+            let mut headless = Headless { ctx, panel, entries: vec![entry], screen, time: 0.0, modifiers: Modifiers::NONE };
             // Popups and scroll areas need a few frames to settle.
             headless.frames(vec![]);
             headless
@@ -951,7 +1026,7 @@ mod tests {
             });
             output.textures_delta.clear();
             let texts = output.shapes.iter().filter_map(|s| match &s.shape {
-                Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                Shape::Text(t) if !t.galley.text().is_empty() => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
                 _ => None,
             });
             (actions, texts.collect())
@@ -970,7 +1045,8 @@ mod tests {
         }
 
         fn click(&mut self, pos: Pos2, button: PointerButton) -> (Vec<PanelAction>, Vec<(String, Rect)>) {
-            let press = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            let modifiers = self.modifiers;
+            let press = |pressed| Event::PointerButton { pos, button, pressed, modifiers };
             self.frame(vec![Event::PointerMoved(pos)]);
             let (mut actions, _) = self.frame(vec![press(true)]);
             let (after, texts) = self.frames(vec![press(false)]);
@@ -1002,7 +1078,7 @@ mod tests {
                 let mut headless = Headless::new(theme, color);
                 let menu = headless.open_menu("Brand");
                 let screen = headless.screen;
-                for item in ["Paste", "Paste as text", "Paste as HEX", "Paste as RGB", "Paste as HSL", "Delete"] {
+                for item in ["Paste", "Paste as text", "Paste as HEX", "Paste as RGB", "Paste as HSL", "Add to stack", "Delete"] {
                     assert!(screen.contains_rect(find(&menu, item)), "{theme:?}: {item} is cut off");
                 }
                 let item = find(&menu, &format!("Paste as {}", format.name()));
@@ -1023,7 +1099,6 @@ mod tests {
     fn enter_click_and_quick_keys_paste_a_colour_as_copied() {
         for theme in ThemeId::ALL {
             let mut headless = Headless::new(theme, entry("#FF6842"));
-            let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
             for event in [key(Key::Enter, Modifiers::NONE), key(Key::Num1, Modifiers::ALT)] {
                 assert_eq!(headless.frames(vec![event]).0, [PanelAction::Paste(7)], "{theme:?}");
             }
@@ -1037,6 +1112,98 @@ mod tests {
                 actions = headless.click(button.unwrap().1.center(), PointerButton::Primary).0;
             }
             assert_eq!(actions, [PanelAction::Paste(7)], "{theme:?}");
+        }
+    }
+
+    /// Entries 1, 2 and 3 in a theme, with these ids queued.
+    fn with_stack(theme: ThemeId, queued: &[i64]) -> Headless {
+        let mut headless = Headless::new(theme, entry("first"));
+        headless.entries = [(1, "first"), (2, "second"), (3, "third")]
+            .map(|(id, text)| Entry { id, ..entry(text) })
+            .into();
+        let mut stack = PasteStack::default();
+        queued.iter().for_each(|id| stack.toggle(*id));
+        headless.panel.set_stack(stack, Some("Ctrl+Alt+N".into()));
+        headless.frames(vec![]);
+        headless
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn every_theme_shows_the_stack_and_its_order() {
+        for theme in ThemeId::ALL {
+            let mut headless = with_stack(theme, &[2, 1]);
+            let (_, texts) = headless.frames(vec![]);
+            let screen = headless.screen;
+            for text in ["2 left", "Next: second", "Ctrl+Alt+N", "×"] {
+                assert!(screen.contains_rect(find(&texts, text)), "{theme:?}: {text} is cut off");
+            }
+            let bar = find(&texts, "Next: second");
+            assert!(bar.right() <= find(&texts, "Ctrl+Alt+N").left(), "{theme:?}: the bar overlaps itself");
+            let (one, two) = (find(&texts, "1"), find(&texts, "2"));
+            assert!(screen.contains_rect(one) && screen.contains_rect(two), "{theme:?}: a badge is cut off");
+            // A badge sits on the corner of its row's icon, but on no words.
+            let words = texts.iter().filter(|(text, _)| text.contains(char::is_alphanumeric));
+            for (text, rect) in words {
+                let badge = [one, two].contains(rect);
+                assert!(badge || !(rect.intersects(one) || rect.intersects(two)), "{theme:?}: a badge covers {text}");
+            }
+            let near = |badge: Rect, title: &str| badge.center().distance(find(&texts, title).center());
+            assert!(near(one, "second") < near(one, "first"), "{theme:?}: 1 is on the wrong entry");
+
+            let (actions, _) = headless.click(find(&texts, "Ctrl+Alt+N").center(), PointerButton::Primary);
+            assert_eq!(actions, [PanelAction::PasteNext], "{theme:?}");
+            let (actions, _) = headless.click(find(&texts, "×").center(), PointerButton::Primary);
+            assert_eq!(actions, [PanelAction::CancelStack], "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn the_stack_bar_keeps_a_labelled_entry_hidden() {
+        let mut headless = with_stack(ThemeId::default(), &[2]);
+        headless.entries[1].label = Some("Key".into());
+        let (_, texts) = headless.frames(vec![]);
+        find(&texts, "Next: Key");
+        assert!(!texts.iter().any(|(text, _)| text.contains("second")));
+    }
+
+    #[test]
+    fn the_keyboard_queues_and_cancels() {
+        let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        for theme in ThemeId::ALL {
+            let mut headless = with_stack(theme, &[]);
+            let queue = key(Key::Enter, Modifiers::COMMAND);
+            assert_eq!(headless.frames(vec![queue.clone()]).0, [PanelAction::ToggleQueued(1)], "{theme:?}");
+            assert_eq!(headless.frames(vec![key(Key::Enter, ctrl_shift)]).0, [], "{theme:?}: nothing to cancel");
+            let mut headless = with_stack(theme, &[1]);
+            assert_eq!(headless.frames(vec![key(Key::Enter, ctrl_shift)]).0, [PanelAction::CancelStack], "{theme:?}");
+            assert_eq!(headless.frames(vec![key(Key::Enter, Modifiers::NONE)]).0, [PanelAction::Paste(1)], "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn the_menu_queues_and_ctrl_click_only_with_a_stack() {
+        for theme in ThemeId::ALL {
+            for (queued, item) in [(&[][..], "Add to stack"), (&[1], "Remove from stack")] {
+                let mut headless = with_stack(theme, queued);
+                let menu = headless.open_menu("first");
+                let (actions, _) = headless.click(find(&menu, item).center(), PointerButton::Primary);
+                assert_eq!(actions, [PanelAction::ToggleQueued(1)], "{theme:?}");
+            }
+            for (queued, wanted) in [(&[][..], PanelAction::Paste(3)), (&[1], PanelAction::ToggleQueued(3))] {
+                let mut headless = with_stack(theme, queued);
+                let (_, texts) = headless.frames(vec![]);
+                let pos = find(&texts, "third").center();
+                headless.modifiers = Modifiers::COMMAND | Modifiers::CTRL;
+                headless.frame(vec![Event::ModifiersChanged(headless.modifiers)]);
+                let (actions, _) = headless.click(pos, PointerButton::Primary);
+                // Studio selects on a click, with or without Ctrl.
+                let selects = theme == ThemeId::Studio && queued.is_empty();
+                assert_eq!(actions, if selects { vec![] } else { vec![wanted] }, "{theme:?}");
+            }
         }
     }
 

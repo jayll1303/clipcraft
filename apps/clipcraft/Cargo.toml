@@ -18,6 +18,9 @@ global-hotkey.workspace = true
 log.workspace = true
 tray-icon.workspace = true
 
+[dev-dependencies]
+arboard.workspace = true
+
 [build-dependencies]
 winresource.workspace = true
 

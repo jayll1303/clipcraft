@@ -151,6 +151,12 @@ impl Drop for WinV {
     }
 }
 
+/// Whether Ctrl, Alt, Shift or Win is held down in any app. Always false on
+/// other systems.
+pub fn modifiers_held() -> bool {
+    imp::modifiers_held()
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
@@ -164,8 +170,8 @@ mod imp {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_MENU,
-        VK_SHIFT,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LWIN,
+        VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -256,6 +262,10 @@ mod imp {
         unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
     }
 
+    pub fn modifiers_held() -> bool {
+        [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(held)
+    }
+
     /// Sends key events marked as the hook's own.
     fn send(keys: &[(u32, bool)]) {
         let inputs: Vec<INPUT> = keys
@@ -330,6 +340,10 @@ mod imp {
         }
 
         pub fn stop(self) {}
+    }
+
+    pub fn modifiers_held() -> bool {
+        false
     }
 }
 
