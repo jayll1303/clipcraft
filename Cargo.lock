@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "clipcraft"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clipcraft-core",
  "clipcraft-platform",
@@ -342,14 +342,14 @@ dependencies = [
 
 [[package]]
 name = "clipcraft-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
 ]
 
 [[package]]
 name = "clipcraft-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "clipcraft-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clipcraft-core",
  "image",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "clipcraft-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clipcraft-core",
  "egui",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "clipcraft-win-v"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
