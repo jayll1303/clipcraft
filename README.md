@@ -16,6 +16,8 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
 - Captures text, colours (`#FF6842`, `rgb(...)`, `hsl(...)`) and images from the
   system clipboard, with duplicate copies collapsed into one entry. Formatted
   text keeps its formatting and can also be pasted as plain text.
+- Pastes a copied colour as HEX, RGB or HSL from the entry's menu, whichever
+  way it was copied; see [Colour formats](#colour-formats).
 - Search-as-you-type, an All / Pinned tab, pinning, labels and deletion. A
   label hides the entry's content until you choose Show original.
 - Quick paste with `Alt+1`–`Alt+9`, or `Enter` on the selected entry.
@@ -34,8 +36,7 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
 See [the feature inventory](plans/261222-0248-port-clipboard-mods/feature-inventory.md)
 for what came over from Win+V and Win+V Panel Tweaks and what did not.
 
-Planned: collections and smart lists, paste stack, colour-format
-transformations, snippets and backup/export.
+Planned: collections and smart lists, paste stack, snippets and backup/export.
 
 ## Download
 
@@ -71,6 +72,28 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 
 The window opens next to the pointer, moves by any empty part and resizes from
 the bottom-right corner.
+
+## Colour formats
+
+A colour's menu (right-click, or ⋯ on the row) offers **Paste as HEX**, **Paste
+as RGB** and **Paste as HSL**. `Enter`, a click and `Alt+1`–`9` still paste the
+text as it was copied, and the history keeps that text whichever format you
+choose.
+
+| Format | Opaque | With alpha |
+|---|---|---|
+| HEX | `#FF6842` | `#FF684280` |
+| RGB | `rgb(255, 104, 66)` | `rgba(255, 104, 66, 0.5)` |
+| HSL | `hsl(12, 100%, 63%)` | `hsla(12, 100%, 63%, 0.5)` |
+
+- **Case.** Hex digits are upper case, function names lower case.
+- **Alpha.** Every format carries it. HEX adds two digits; RGB and HSL write 0
+  to 1 with two decimals, or three where two would change the value (`1/255` is
+  `0.004`, not `0`).
+- **Rounding.** Colours are read at 8 bits per channel, alpha included. HSL uses
+  whole numbers, or one decimal where whole numbers would give a different
+  colour (`#FF0001` is `hsl(359.8, 100%, 50%)`), so every format reads back as
+  the same 8-bit colour.
 
 ## Themes
 

@@ -9,8 +9,8 @@ pub mod flavor;
 pub mod retention;
 pub mod settings;
 
-pub use color::Rgba;
-pub use entry::{Captured, Entry, EntryKind, ImageMeta, RgbaImage};
+pub use color::{ColorFormat, Rgba};
+pub use entry::{Captured, Entry, EntryKind, ImageMeta, PasteAs, RgbaImage};
 pub use filter::{Tab, filter_entries};
 pub use flavor::{TextFlavor, text_flavor};
 pub use retention::{PruneCandidate, Retention};

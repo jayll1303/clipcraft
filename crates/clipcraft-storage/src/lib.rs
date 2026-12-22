@@ -256,7 +256,7 @@ fn png_bytes(image: &image::DynamicImage) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use clipcraft_core::{Captured, EntryKind, Retention, RgbaImage};
+    use clipcraft_core::{Captured, ColorFormat, EntryKind, PasteAs, Retention, RgbaImage};
 
     use super::Store;
 
@@ -359,6 +359,17 @@ mod tests {
         store.record(&rich, 3).unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
         assert_eq!(store.content(id).unwrap(), Some(rich));
+    }
+
+    #[test]
+    fn pasting_a_colour_in_another_format_leaves_the_entry_as_copied() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.record(&text("#ff684280"), 1).unwrap();
+        let before = store.list().unwrap();
+        let pasted = store.content(id).unwrap().unwrap().into_pasted(PasteAs::Color(ColorFormat::Rgb));
+        assert_eq!(pasted, text("rgba(255, 104, 66, 0.5)"));
+        assert_eq!(store.list().unwrap(), before);
+        assert_eq!(store.content(id).unwrap(), Some(text("#ff684280")));
     }
 
     #[test]

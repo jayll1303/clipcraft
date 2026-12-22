@@ -1,6 +1,6 @@
 //! What ClipCraft captures from the clipboard and keeps in its history.
 
-use crate::color::{self, Rgba};
+use crate::color::{self, ColorFormat, Rgba};
 
 /// An image as 8-bit RGBA rows, top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,17 @@ pub enum Captured {
     /// Formatted text: the HTML fragment and its plain-text version.
     Rich { text: String, html: String },
     Image(RgbaImage),
+}
+
+/// How an entry goes on the clipboard when it is pasted. The stored entry
+/// stays as it was copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteAs {
+    Original,
+    /// Without formatting.
+    PlainText,
+    /// A colour rewritten in another notation, without formatting.
+    Color(ColorFormat),
 }
 
 impl Captured {
@@ -54,6 +65,19 @@ impl Captured {
         match self {
             Captured::Rich { text, .. } => Captured::Text(text),
             other => other,
+        }
+    }
+
+    /// What to put on the clipboard for `paste_as`. Text that is not a colour
+    /// has no colour formats and stays as it is.
+    pub fn into_pasted(self, paste_as: PasteAs) -> Captured {
+        match (paste_as, &self) {
+            (PasteAs::Original, _) => self,
+            (PasteAs::PlainText, _) => self.into_plain(),
+            (PasteAs::Color(format), Captured::Text(text) | Captured::Rich { text, .. }) => {
+                color::parse(text).map_or(self, |color| Captured::Text(color.to_format(format)))
+            }
+            (PasteAs::Color(_), Captured::Image(_)) => self,
         }
     }
 }
@@ -155,7 +179,7 @@ impl Entry {
 
 #[cfg(test)]
 mod tests {
-    use super::{Captured, Entry, EntryKind, ImageMeta, RgbaImage};
+    use super::{Captured, ColorFormat, Entry, EntryKind, ImageMeta, PasteAs, RgbaImage};
 
     fn text_entry(text: &str) -> Entry {
         Entry {
@@ -196,6 +220,19 @@ mod tests {
         let rich = Captured::Rich { text: "#FF6842".into(), html: "<b>#FF6842</b>".into() };
         assert_eq!(rich.kind(), EntryKind::Color);
         assert_eq!(rich.into_plain(), Captured::Text("#FF6842".into()));
+    }
+
+    #[test]
+    fn a_colour_pastes_in_the_chosen_format() {
+        let text = |text: &str| Captured::Text(text.into());
+        let rich = Captured::Rich { text: " #ff684280 ".into(), html: "<b>#ff684280</b>".into() };
+        assert_eq!(rich.clone().into_pasted(PasteAs::Original), rich);
+        assert_eq!(rich.clone().into_pasted(PasteAs::PlainText), text(" #ff684280 "));
+        let pasted = |format| rich.clone().into_pasted(PasteAs::Color(format));
+        assert_eq!(pasted(ColorFormat::Hex), text("#FF684280"));
+        assert_eq!(pasted(ColorFormat::Rgb), text("rgba(255, 104, 66, 0.5)"));
+        assert_eq!(pasted(ColorFormat::Hsl), text("hsla(12, 100%, 63%, 0.5)"));
+        assert_eq!(text("hello").into_pasted(PasteAs::Color(ColorFormat::Hex)), text("hello"));
     }
 
     #[test]

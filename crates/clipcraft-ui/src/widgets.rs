@@ -377,7 +377,11 @@ mod tests {
 
     #[test]
     fn details_cover_what_the_row_hides() {
-        assert_eq!(details(&entry("#FF6842"), false), "#FF6842 · RGB(255, 104, 66) · HSL(12, 100%, 63%)");
+        assert_eq!(details(&entry("#FF6842"), false), "#FF6842 · rgb(255, 104, 66) · hsl(12, 100%, 63%)");
+        assert_eq!(
+            details(&entry("#FF684280"), false),
+            "#FF684280 · rgba(255, 104, 66, 0.5) · hsla(12, 100%, 63%, 0.5)"
+        );
         assert_eq!(details(&entry("hello"), false), "hello\n5 characters");
         let mut rich = entry("hello");
         rich.rich = true;
