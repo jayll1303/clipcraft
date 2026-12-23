@@ -199,6 +199,9 @@ and nothing else. Settings shows what Windows will really do:
 - If the value names another path, because `clipcraft.exe` was moved or another
   copy was turned on, Settings shows that path. Tick the setting to start the
   copy that is running.
+- If `clipcraft.exe` was moved or deleted while ClipCraft runs, Settings says
+  that Windows will not find it. Open ClipCraft from its new place, then tick
+  the setting.
 
 Turn the setting off before you delete ClipCraft. Windows ignores a value whose
 program is gone, but keeps it in the list.

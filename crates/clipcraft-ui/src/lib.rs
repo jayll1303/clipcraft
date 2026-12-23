@@ -998,7 +998,7 @@ fn settings_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction
 /// Shows what Windows will do at sign-in, which the user can also change
 /// outside ClipCraft.
 fn startup_setting(ui: &mut Ui, startup: &StartupState, actions: &mut Vec<PanelAction>) {
-    let can_change = !matches!(startup, StartupState::Unavailable | StartupState::TurnedOffInWindows);
+    let can_change = matches!(startup, StartupState::Off | StartupState::On | StartupState::OtherPath(_));
     let mut on = *startup == StartupState::On;
     let checkbox = ui.add_enabled(can_change, egui::Checkbox::new(&mut on, "Start with Windows"));
     if checkbox.on_hover_text("Starts ClipCraft hidden in the tray when you sign in.").changed() {
@@ -1011,6 +1011,9 @@ fn startup_setting(ui: &mut Ui, startup: &StartupState, actions: &mut Vec<PanelA
             "Turned off in Windows. Turn it on in Task Manager › Startup apps.".to_owned()
         }
         StartupState::OtherPath(path) => format!("Set for another path: {path}. Tick to start this copy instead."),
+        StartupState::Missing(path) => {
+            format!("Windows will not find {path}: it was moved or deleted. Open ClipCraft from its new place first.")
+        }
     };
     ui.indent("startup-note", |ui| {
         ui.add(egui::Label::new(RichText::new(note).weak()).wrap());
@@ -1300,6 +1303,8 @@ mod tests {
                 (StartupState::On, "Start with Windows", Some(false)),
                 (StartupState::OtherPath(old.into()), "Start with Windows", Some(true)),
                 (StartupState::OtherPath(old.into()), "Remove from startup apps", Some(false)),
+                (StartupState::Missing(old.into()), "Start with Windows", None),
+                (StartupState::Missing(old.into()), "Remove from startup apps", Some(false)),
                 (StartupState::TurnedOffInWindows, "Start with Windows", None),
                 (StartupState::TurnedOffInWindows, "Remove from startup apps", Some(false)),
                 (StartupState::Unavailable, "Start with Windows", None),
