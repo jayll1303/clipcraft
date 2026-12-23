@@ -20,11 +20,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clipcraft_core::{Captured, Entry, PasteAs, Retention, Settings, Tab};
+use clipcraft_core::{Captured, Entry, PasteAs, PasteStack, Retention, Settings, Tab};
 use clipcraft_platform::{SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
-use clipcraft_win_v::WinV;
+use clipcraft_win_v::{WinV, modifiers_held};
 use eframe::egui::{self, ViewportCommand};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -33,8 +33,15 @@ const DEFAULT_HOTKEY: &str = "ctrl+alt+KeyV";
 /// Opens the window on the Pinned tab, as Win+Alt+V does in Win+V Panel
 /// Tweaks. That mod keeps Win+Alt+V, so ClipCraft adds Shift to its own.
 const DEFAULT_PINNED_HOTKEY: &str = "ctrl+alt+shift+KeyV";
+/// Paste the stack's next entry; the first one that is free is taken from
+/// other apps only while a stack is active. Ctrl+V itself is never taken.
+const NEXT_HOTKEYS: [&str; 2] = ["ctrl+alt+KeyN", "ctrl+alt+shift+KeyN"];
 /// Time for the previous app to take focus back before Ctrl+V is pressed.
 const PASTE_DELAY: Duration = Duration::from_millis(120);
+
+/// Time for the target app to read the clipboard before the stack's next entry
+/// may replace what is on it.
+const READ_DELAY: Duration = Duration::from_millis(250);
 
 /// Where a window that starts hidden waits, off every screen, so that nothing
 /// flashes when it is first restored.
@@ -46,6 +53,10 @@ pub enum AppEvent {
     /// Shows the window on the tab, or hides it if it already shows that tab.
     ToggleWindow(Tab),
     ShowWindow,
+    /// Paste the stack's next entry.
+    PasteNext,
+    /// The paste of a stack's entry is over.
+    PastedNext,
     TogglePause,
     SetTheme(ThemeId),
     Quit,
@@ -132,12 +143,16 @@ fn main() -> eframe::Result {
                 )),
                 None => {}
             }
+            let next_ids = NEXT_HOTKEYS.map(|text| text.parse::<HotKey>().ok().map(|hotkey| hotkey.id()));
             let on_hotkey = events.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-                if event.state == HotKeyState::Pressed
-                    && let Some((_, tab)) = routes.iter().find(|(id, _)| *id == event.id)
-                {
+                if event.state != HotKeyState::Pressed {
+                    return;
+                }
+                if let Some((_, tab)) = routes.iter().find(|(id, _)| *id == event.id) {
                     on_hotkey.send(AppEvent::ToggleWindow(*tab));
+                } else if next_ids.contains(&Some(event.id)) {
+                    on_hotkey.send(AppEvent::PasteNext);
                 }
             }));
             let hotkey_status = (!problems.is_empty()).then(|| problems.join(" "));
@@ -153,6 +168,8 @@ fn main() -> eframe::Result {
                 store,
                 clipboard,
                 events: receiver,
+                sender: events,
+                press_paste: press_paste_once_keys_are_up,
                 tray,
                 hotkeys,
                 hotkey_status,
@@ -277,6 +294,27 @@ fn register_hotkey(manager: Option<&GlobalHotKeyManager>, text: &str) -> Result<
     Ok(hotkey)
 }
 
+/// Takes the shortcut that pastes the stack's next entry.
+fn register_next_hotkey(manager: Option<&GlobalHotKeyManager>) -> Option<(HotKey, String)> {
+    NEXT_HOTKEYS.iter().find_map(|text| Some((register_hotkey(manager, text).ok()?, pretty_shortcut(text))))
+}
+
+/// Presses Ctrl+V in the app with keyboard focus, once the shortcut that asked
+/// for it is released and does not turn it into another shortcut.
+fn press_paste_once_keys_are_up() {
+    while modifiers_held() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(PASTE_DELAY);
+    press_paste();
+}
+
+fn press_paste() {
+    if let Err(e) = send_paste_keystroke() {
+        eprintln!("Paste: {e}");
+    }
+}
+
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -286,6 +324,9 @@ struct Parts {
     store: Store,
     clipboard: SystemClipboard,
     events: Receiver<AppEvent>,
+    sender: EventSender,
+    /// Pastes in the app with keyboard focus; blocks until it has.
+    press_paste: fn(),
     tray: Option<tray::Tray>,
     hotkeys: Option<GlobalHotKeyManager>,
     hotkey_status: Option<String>,
@@ -303,8 +344,8 @@ struct ClipCraft {
     clipboard: SystemClipboard,
     events: Receiver<AppEvent>,
     tray: Option<tray::Tray>,
-    /// Kept alive so the shortcut stays registered.
-    _hotkeys: Option<GlobalHotKeyManager>,
+    /// Kept alive so the shortcuts stay registered.
+    hotkeys: Option<GlobalHotKeyManager>,
     /// The registered shortcut that opens the window, for the empty state.
     shortcut: Option<String>,
     /// Win+V opening ClipCraft instead of Windows' panel, when turned on.
@@ -324,6 +365,17 @@ struct ClipCraft {
     /// Entry to paste once every modifier key is up, so Alt+1 does not
     /// arrive in the target app as Ctrl+Alt+V.
     pending_paste: Option<(i64, PasteAs)>,
+    /// Entries to paste one by one; gone when the app quits.
+    stack: PasteStack,
+    /// The shortcut that pastes the next one, while the stack is active.
+    next_hotkey: Option<(HotKey, String)>,
+    /// A stack's entry is being pasted; another must not replace it on the
+    /// clipboard yet.
+    pasting_next: bool,
+    /// Presses of the shortcut still to be carried out.
+    next_presses: usize,
+    sender: EventSender,
+    press_paste: fn(),
     quitting: bool,
 }
 
@@ -334,7 +386,7 @@ impl ClipCraft {
             clipboard: parts.clipboard,
             events: parts.events,
             tray: parts.tray,
-            _hotkeys: parts.hotkeys,
+            hotkeys: parts.hotkeys,
             shortcut: parts.shortcut,
             win_v: parts.win_v,
             _instance: parts.instance,
@@ -346,6 +398,12 @@ impl ClipCraft {
             parked: parts.parked,
             was_focused: false,
             pending_paste: None,
+            stack: PasteStack::default(),
+            next_hotkey: None,
+            pasting_next: false,
+            next_presses: 0,
+            sender: parts.sender,
+            press_paste: parts.press_paste,
             quitting: false,
         };
         app.panel.set_theme(ctx, parts.theme);
@@ -367,10 +425,30 @@ impl ClipCraft {
         match self.store.list() {
             Ok(entries) => {
                 self.panel.retain_thumbnails(&entries);
+                self.stack.retain(|id| entries.iter().any(|e| e.id == id));
                 self.entries = entries;
+                self.show_stack();
             }
             Err(e) => self.panel.set_status(Some(format!("Could not read history: {e}"))),
         }
+    }
+
+    /// Shows the stack in the panel, and holds its shortcut only while the
+    /// stack is active.
+    fn show_stack(&mut self) {
+        if self.stack.is_active() {
+            if self.next_hotkey.is_none() {
+                self.next_hotkey = register_next_hotkey(self.hotkeys.as_ref());
+            }
+        } else {
+            self.next_presses = 0;
+            if let (Some((hotkey, _)), Some(manager)) = (self.next_hotkey.take(), &self.hotkeys) {
+                let released = manager.unregister(hotkey);
+                self.report("Could not give the stack's shortcut back", released);
+            }
+        }
+        let shortcut = self.next_hotkey.as_ref().map(|(_, text)| text.clone());
+        self.panel.set_stack(self.stack.clone(), shortcut);
     }
 
     fn prune(&mut self) {
@@ -505,7 +583,8 @@ impl ClipCraft {
         match event {
             AppEvent::Captured(captured) => {
                 let recorded = self.store.record(&captured, now());
-                if self.report("Could not save clipboard", recorded).is_some() {
+                if let Some(id) = self.report("Could not save clipboard", recorded) {
+                    self.stack.add_copy(id);
                     self.prune();
                     self.reload();
                 }
@@ -513,6 +592,14 @@ impl ClipCraft {
             AppEvent::ToggleWindow(tab) if self.visible && self.panel.tab() == tab => self.hide(ctx),
             AppEvent::ToggleWindow(tab) => self.show(ctx, tab),
             AppEvent::ShowWindow => self.show(ctx, Tab::All),
+            AppEvent::PasteNext => {
+                self.next_presses += 1;
+                self.paste_next(ctx);
+            }
+            AppEvent::PastedNext => {
+                self.pasting_next = false;
+                self.paste_next(ctx);
+            }
             AppEvent::TogglePause => self.set_paused(!self.clipboard.is_paused()),
             AppEvent::SetTheme(theme) => self.set_theme(ctx, theme),
             AppEvent::Quit => {
@@ -538,6 +625,18 @@ impl ClipCraft {
             }
             PanelAction::SetSettings(settings) => {
                 self.set_settings(ctx, settings);
+                Ok(())
+            }
+            PanelAction::ToggleQueued(id) => {
+                self.stack.toggle(id);
+                Ok(())
+            }
+            PanelAction::PasteNext => {
+                self.handle_event(ctx, AppEvent::PasteNext);
+                Ok(())
+            }
+            PanelAction::CancelStack => {
+                self.stack.clear();
                 Ok(())
             }
             PanelAction::TogglePin(id) => {
@@ -569,24 +668,60 @@ impl ClipCraft {
         }
     }
 
-    /// Puts the entry on the clipboard as `paste_as`, hides the window and
-    /// presses Ctrl+V in the app that gets focus back.
-    fn paste(&mut self, ctx: &egui::Context, id: i64, paste_as: PasteAs) {
+    /// Puts the entry on the clipboard as `paste_as`; returns whether it is
+    /// there.
+    fn put_on_clipboard(&mut self, id: i64, paste_as: PasteAs) -> bool {
         let content = self.store.content(id);
-        let Some(Some(content)) = self.report("Could not load entry", content) else { return };
+        let Some(Some(content)) = self.report("Could not load entry", content) else { return false };
         let written = self.clipboard.write(&content.into_pasted(paste_as));
         if self.report("Could not write clipboard", written).is_none() {
-            return;
+            return false;
         }
         let touched = self.store.touch(id, now());
         self.report("Could not update history", touched);
+        true
+    }
+
+    /// Puts the entry on the clipboard, hides the window and presses Ctrl+V in
+    /// the app that gets focus back.
+    fn paste(&mut self, ctx: &egui::Context, id: i64, paste_as: PasteAs) {
+        if !self.put_on_clipboard(id, paste_as) {
+            return;
+        }
         self.reload();
         self.hide(ctx);
         thread::spawn(|| {
             thread::sleep(PASTE_DELAY);
-            if let Err(e) = send_paste_keystroke() {
-                eprintln!("ClipCraft paste: {e}");
-            }
+            press_paste();
+        });
+    }
+
+    /// Pastes the stack's next entry if one was asked for and the paste before
+    /// it is over. An entry that cannot be put on the clipboard stays next.
+    fn paste_next(&mut self, ctx: &egui::Context) {
+        if self.pasting_next || self.next_presses == 0 {
+            return;
+        }
+        let Some(id) = self.stack.next() else {
+            self.next_presses = 0;
+            return;
+        };
+        if !self.put_on_clipboard(id, PasteAs::Original) {
+            self.next_presses = 0;
+            return;
+        }
+        self.next_presses -= 1;
+        self.stack.advance();
+        self.reload();
+        if self.visible {
+            self.hide(ctx);
+        }
+        self.pasting_next = true;
+        let (press_paste, sender) = (self.press_paste, self.sender.clone());
+        thread::spawn(move || {
+            press_paste();
+            thread::sleep(READ_DELAY);
+            sender.send(AppEvent::PastedNext);
         });
     }
 }
@@ -703,6 +838,8 @@ mod tests {
             store: Store::open_in_memory().unwrap(),
             clipboard: SystemClipboard::new(),
             events,
+            sender: sender.clone(),
+            press_paste: || {},
             tray: None,
             hotkeys: None,
             hotkey_status: None,
@@ -732,6 +869,95 @@ mod tests {
             assert_eq!(app.pending_paste, Some((id, paste_as)));
             assert_eq!(app.store.list().unwrap(), before);
         }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copies_join_an_active_stack_and_deleted_entries_leave_it() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "stack");
+        let copy = |text: &str| AppEvent::Captured(Captured::Text(text.into()));
+        frame(&mut app, &ctx, vec![copy("one"), copy("two")]);
+        assert!(!app.stack.is_active(), "copies alone start no stack");
+
+        let id = |app: &ClipCraft, text: &str| app.entries.iter().find(|e| e.text == text).unwrap().id;
+        let (one, two) = (id(&app, "one"), id(&app, "two"));
+        app.handle_action(&ctx, PanelAction::ToggleQueued(two));
+        app.handle_action(&ctx, PanelAction::ToggleQueued(one));
+        frame(&mut app, &ctx, vec![copy("three"), copy("two")]);
+        let three = id(&app, "three");
+        assert_eq!([two, one, three].map(|id| app.stack.position(id)), [Some(1), Some(2), Some(3)]);
+
+        app.handle_action(&ctx, PanelAction::Delete(two));
+        assert_eq!([one, three].map(|id| app.stack.position(id)), [Some(1), Some(2)]);
+        app.handle_action(&ctx, PanelAction::ClearUnpinned);
+        assert!(!app.stack.is_active());
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn without_a_stack_paste_next_does_nothing_now_or_later() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "no-stack");
+        let id = app.store.record(&Captured::Text("one".into()), 1).unwrap();
+        app.reload();
+        frame(&mut app, &ctx, vec![AppEvent::PasteNext]);
+        app.handle_action(&ctx, PanelAction::ToggleQueued(id));
+        frame(&mut app, &ctx, vec![AppEvent::PastedNext]);
+        assert_eq!((app.stack.next(), app.next_presses, app.pasting_next), (Some(id), 0, false));
+        app.handle_action(&ctx, PanelAction::CancelStack);
+        assert!(!app.stack.is_active());
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "writes the system clipboard; run it in a session or window station of its own"]
+    fn each_press_puts_the_next_entry_on_the_clipboard() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "stack-clipboard");
+        let on_clipboard = || arboard::Clipboard::new().unwrap().get_text().unwrap();
+        let ids = ["one", "two", "three"].map(|text| app.store.record(&Captured::Text(text.into()), 1).unwrap());
+        app.reload();
+        ids.into_iter().for_each(|id| app.handle_action(&ctx, PanelAction::ToggleQueued(id)));
+
+        // The second press waits until the first paste is over.
+        frame(&mut app, &ctx, vec![AppEvent::PasteNext, AppEvent::PasteNext]);
+        assert_eq!((on_clipboard().as_str(), app.stack.len()), ("one", 2));
+        frame(&mut app, &ctx, vec![AppEvent::PastedNext]);
+        assert_eq!((on_clipboard().as_str(), app.stack.len()), ("two", 1));
+        frame(&mut app, &ctx, vec![AppEvent::PastedNext]);
+        assert_eq!(app.stack.len(), 1, "no press left");
+        frame(&mut app, &ctx, vec![AppEvent::PasteNext]);
+        assert_eq!((on_clipboard().as_str(), app.stack.is_active()), ("three", false));
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "takes a system-wide shortcut; run it on a desktop nobody is using"]
+    fn the_shortcut_is_held_only_while_a_stack_is_active() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "stack-shortcut");
+        app.hotkeys = Some(super::GlobalHotKeyManager::new().unwrap());
+        // Stands for another app that wants the same shortcuts.
+        let other = super::GlobalHotKeyManager::new().unwrap();
+        let free = || {
+            let (hotkey, text) = super::register_next_hotkey(Some(&other)).unwrap();
+            other.unregister(hotkey).unwrap();
+            text
+        };
+        let id = app.store.record(&Captured::Text("one".into()), 1).unwrap();
+        app.reload();
+        assert_eq!(free(), "Ctrl+Alt+N");
+        app.handle_action(&ctx, PanelAction::ToggleQueued(id));
+        assert_eq!(app.next_hotkey.as_ref().unwrap().1, "Ctrl+Alt+N");
+        assert_eq!(free(), "Ctrl+Alt+Shift+N", "the first is taken");
+        app.handle_action(&ctx, PanelAction::CancelStack);
+        assert!(app.next_hotkey.is_none());
+        assert_eq!(free(), "Ctrl+Alt+N", "given back");
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }

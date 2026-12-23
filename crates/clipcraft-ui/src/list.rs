@@ -11,7 +11,7 @@ use egui::{
 };
 
 use crate::theme::{Leading, Look, Selection};
-use crate::widgets::{Icon, Kind, entry_color, icon_button, key_hint, key_size, paint_cover};
+use crate::widgets::{Icon, Kind, entry_color, icon_button, key_hint, key_size, paint_badge, paint_cover};
 use crate::{QUICK_KEYS, Shared, entry_menu};
 
 const LEADING_SLOT: f32 = 32.0;
@@ -91,6 +91,10 @@ fn row(ui: &mut Ui, s: &mut Shared<'_, '_>, index: usize, entry: &Entry) -> f32 
     let mut row_ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
     row_ui.spacing_mut().item_spacing.x = 16.0;
     leading(&mut row_ui, s, entry, &state, thumbnail);
+    if let Some(position) = s.stack.position(entry.id) {
+        let corner = egui::pos2(row_ui.min_rect().right() - 2.0, rect.center().y - 11.0);
+        paint_badge(&row_ui, &look, corner, position);
+    }
     row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         trailing(ui, s, entry, &state);

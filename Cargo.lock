@@ -328,6 +328,7 @@ dependencies = [
 name = "clipcraft"
 version = "0.2.0"
 dependencies = [
+ "arboard",
  "clipcraft-core",
  "clipcraft-platform",
  "clipcraft-storage",

@@ -11,7 +11,7 @@ use egui::{
 };
 
 use crate::theme::{CardStyle, Look};
-use crate::widgets::{Icon, Kind, entry_color, key_size, paint_cover, paint_key, readable_on};
+use crate::widgets::{BADGE, Icon, Kind, entry_color, key_size, paint_badge, paint_cover, paint_key, readable_on};
 use crate::{QUICK_KEYS, Shared};
 
 const GRID_GAP: f32 = 16.0;
@@ -83,8 +83,12 @@ fn card(ui: &mut Ui, s: &mut Shared<'_, '_>, index: usize, entry: &Entry, rect: 
         CardStyle::Paper => paper(ui, s, &card),
         CardStyle::Shelf => shelf_card(ui, s, &card),
     }
-    if s.settings.quick_paste {
-        key(ui, &look, &card);
+    let hint = s.settings.quick_paste && index < QUICK_KEYS.len();
+    let hint = if hint { key(ui, &look, &card) } else { key_rect(&look, &card, Vec2::new(0.0, BADGE)) };
+    if let Some(position) = s.stack.position(entry.id) {
+        // Beside the Alt+N hint, on the side away from the card's edge.
+        let side = if look.card == CardStyle::Shelf { hint.right() + 16.0 } else { hint.left() - 16.0 };
+        paint_badge(ui, &look, Pos2::new(side, hint.center().y), position);
     }
     response.on_hover_text_at_pointer(s.details(entry));
 }
@@ -139,13 +143,8 @@ fn frame(ui: &Ui, look: &Look, card: &Card<'_>, hovered: bool) {
     }
 }
 
-/// The Alt+N hint in the corner the theme puts it in.
-fn key(ui: &Ui, look: &Look, card: &Card<'_>) {
-    if card.index >= QUICK_KEYS.len() {
-        return;
-    }
-    let text = format!("Alt {}", card.index + 1);
-    let size = key_size(ui, look, &text);
+/// Where a key hint of this size goes: the corner the theme puts it in.
+fn key_rect(look: &Look, card: &Card<'_>, size: Vec2) -> Rect {
     let inset = 10.0;
     let rect = card.rect;
     let min = match look.card {
@@ -153,14 +152,21 @@ fn key(ui: &Ui, look: &Look, card: &Card<'_>) {
         CardStyle::Paper => Pos2::new(rect.right() - inset - size.x, rect.bottom() - inset - size.y),
         CardStyle::Shelf => Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
     };
-    let rect = Rect::from_min_size(min, size);
+    Rect::from_min_size(min, size)
+}
+
+/// Paints the Alt+N hint; returns where.
+fn key(ui: &Ui, look: &Look, card: &Card<'_>) -> Rect {
+    let text = format!("Alt {}", card.index + 1);
+    let rect = key_rect(look, card, key_size(ui, look, &text));
     // On dark shelf cards the chip turns translucent with white text.
     if look.card == CardStyle::Shelf && card.ink == Color32::WHITE && card.kind != Kind::Image {
         ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(46));
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, &text, look.font(13.5), Color32::WHITE);
-        return;
+        return rect;
     }
     paint_key(ui, look, rect, &text, false);
+    rect
 }
 
 /// Wrapped text cut to `rows` lines with an ellipsis.
@@ -319,7 +325,14 @@ fn shelf_card(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>) {
         }
         Kind::Text => {
             let top = Pos2::new(inner.left(), inner.top() + inner.height() * 0.3);
-            let galley = text_block(ui, &text, look.font(21.0), card.ink, inner.width(), 5);
+            let mut galley = text_block(ui, &text, look.font(21.0), card.ink, inner.width(), 5);
+            // The paste stack's bar leaves less room at the smallest height.
+            let room = inner.bottom() - top.y;
+            if galley.size().y > room {
+                let line = galley.size().y / galley.rows.len() as f32;
+                let rows = ((room / line) as usize).max(1);
+                galley = text_block(ui, &text, look.font(21.0), card.ink, inner.width(), rows);
+            }
             ui.painter().galley(top, galley, card.ink);
         }
     }
