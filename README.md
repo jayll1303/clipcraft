@@ -28,8 +28,10 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   private copies (off by default).
 - Nine themes that change both the look and the layout: list, preview, card
   grid and shelf.
-- Tray icon, global shortcut and single-instance handling: launching it again
-  shows the running window.
+- Tray icon and single-instance handling: launching it again shows the running
+  window. It can start hidden with Windows (off by default).
+- Shortcuts that work in any app and [can be changed](#changing-shortcuts) in
+  Settings, and Win+V if you turn it on.
 - Respects the private markers set by password managers, and capture can be
   paused from the window or the tray.
 - History stays in one local SQLite file. Unpinned entries expire after 30
@@ -44,7 +46,13 @@ Planned: collections and smart lists, snippets and backup/export.
 
 Grab the latest Windows build from
 [Releases](https://github.com/jayll1303/clipcraft/releases): either the
-`clipcraft-*-windows-x64.zip` archive or `clipcraft.exe` directly.
+`clipcraft-*-windows-x64.zip` archive or `clipcraft.exe` directly. There is no
+installer: run `clipcraft.exe` from any folder.
+
+- `clipcraft.exe` is not code-signed, so Windows may warn you the first time you
+  run it.
+- To update, quit ClipCraft from its tray menu and replace `clipcraft.exe`. Your
+  history and settings are kept.
 
 ## Run from source
 
@@ -179,7 +187,7 @@ with the version, which is also in the file properties of `clipcraft.exe`.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CLIPCRAFT_DATA_DIR` | `%APPDATA%\ClipCraft\ClipCraft` | Where the SQLite database and the `theme` and `settings` files live |
+| `CLIPCRAFT_DATA_DIR` | `%APPDATA%\ClipCraft\ClipCraft\data` | Where the SQLite database and the `theme` and `settings` files live |
 | `CLIPCRAFT_HOTKEY` | not set | Shortcut that opens the window, in the `global-hotkey` syntax (`ctrl+shift+KeyV`); wins over the setting |
 | `CLIPCRAFT_PINNED_HOTKEY` | not set | Shortcut that opens the Pinned tab; wins over the setting, and empty turns it off |
 
@@ -246,14 +254,15 @@ screen; they do not encrypt it. Nothing is sent over the network.
 |---|---|
 | `clipcraft-core` | Entry model, colour parsing, search, retention |
 | `clipcraft-storage` | SQLite history, dedupe, thumbnails |
-| `clipcraft-platform` | Clipboard watching and writing, Ctrl+V keystroke |
+| `clipcraft-platform` | Clipboard watching and writing, Ctrl+V keystroke, Start with Windows |
+| `clipcraft-win-v` | Win+V takeover through a keyboard hook |
 | `clipcraft-ui` | egui history panel |
 | `apps/clipcraft` | Window, global shortcut, tray |
 
 ## Development
 
 Conventions follow ArtCraft's craft-libs: edition 2024, egui 0.37,
-`unsafe_code = "forbid"`. CI runs on Windows:
+`unsafe_code = "forbid"` everywhere except in `clipcraft-win-v`. CI runs on Windows:
 
 ```powershell
 cargo test --workspace
