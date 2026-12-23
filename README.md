@@ -51,8 +51,6 @@ installer: run `clipcraft.exe` from any folder.
 
 - `clipcraft.exe` is not code-signed, so Windows may warn you the first time you
   run it.
-- If Windows says that `VCRUNTIME140.dll` is missing, install Microsoft's
-  [Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe).
 - To update, quit ClipCraft from its tray menu and replace `clipcraft.exe`. Your
   history and settings are kept.
 
