@@ -18,6 +18,8 @@ const GRID_GAP: f32 = 16.0;
 const SHELF_GAP: f32 = 14.0;
 /// Offset of the Neo-brutalism hard shadow.
 const HARD_SHADOW: f32 = 6.0;
+/// Least room between a link and the Alt+N hint beside it.
+const KEY_GAP: f32 = 8.0;
 
 pub(crate) fn grid(ui: &mut Ui, s: &mut Shared<'_, '_>, visible: &[&Entry]) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -83,8 +85,7 @@ fn card(ui: &mut Ui, s: &mut Shared<'_, '_>, index: usize, entry: &Entry, rect: 
         CardStyle::Paper => paper(ui, s, &card),
         CardStyle::Shelf => shelf_card(ui, s, &card),
     }
-    let hint = s.settings.quick_paste && index < QUICK_KEYS.len();
-    let hint = if hint { key(ui, &look, &card) } else { key_rect(&look, &card, Vec2::new(0.0, BADGE)) };
+    let hint = if has_key(s, index) { key(ui, &look, &card) } else { key_rect(&look, &card, Vec2::new(0.0, BADGE)) };
     if let Some(position) = s.stack.position(entry.id) {
         // Beside the Alt+N hint, on the side away from the card's edge.
         let side = if look.card == CardStyle::Shelf { hint.right() + 16.0 } else { hint.left() - 16.0 };
@@ -155,9 +156,18 @@ fn key_rect(look: &Look, card: &Card<'_>, size: Vec2) -> Rect {
     Rect::from_min_size(min, size)
 }
 
+/// Whether the card at `index` shows an Alt+N hint.
+fn has_key(s: &Shared<'_, '_>, index: usize) -> bool {
+    s.settings.quick_paste && index < QUICK_KEYS.len()
+}
+
+fn key_text(card: &Card<'_>) -> String {
+    format!("Alt {}", card.index + 1)
+}
+
 /// Paints the Alt+N hint; returns where.
 fn key(ui: &Ui, look: &Look, card: &Card<'_>) -> Rect {
-    let text = format!("Alt {}", card.index + 1);
+    let text = key_text(card);
     let rect = key_rect(look, card, key_size(ui, look, &text));
     // On dark shelf cards the chip turns translucent with white text.
     if look.card == CardStyle::Shelf && card.ink == Color32::WHITE && card.kind != Kind::Image {
@@ -259,8 +269,16 @@ fn paper(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>) {
         Kind::Link => {
             let icon = Rect::from_center_size(Pos2::new(inner.center().x, inner.top() + inner.height() * 0.32), Vec2::splat(56.0));
             Icon::Link.paint(ui, icon, 46.0, card.ink);
-            let galley = text_block(ui, &text, look.font(20.0), card.ink, inner.width(), 1);
-            ui.painter().galley(Pos2::new(inner.center().x - galley.size().x / 2.0, icon.bottom() + 8.0), galley, card.ink);
+            let mut galley = text_block(ui, &text, look.font(20.0), card.ink, inner.width(), 1);
+            let mut rect = Align2::CENTER_TOP.anchor_size(Pos2::new(inner.center().x, icon.bottom() + 8.0), galley.size());
+            let hint = key_rect(&look, card, key_size(ui, &look, &key_text(card)));
+            if has_key(s, card.index) && rect.expand(KEY_GAP).intersects(hint) {
+                // Left of the hint, and shorter if the link does not fit there.
+                let right = hint.left() - KEY_GAP;
+                galley = text_block(ui, &text, look.font(20.0), card.ink, right - inner.left(), 1);
+                rect = Align2::RIGHT_TOP.anchor_size(Pos2::new(right, rect.top()), galley.size());
+            }
+            ui.painter().galley(rect.min, galley, card.ink);
         }
         Kind::Label => {
             let icon = Rect::from_min_size(Pos2::new(inner.left(), inner.center().y - 20.0), Vec2::splat(40.0));
@@ -276,7 +294,8 @@ fn paper(ui: &mut Ui, s: &mut Shared<'_, '_>, card: &Card<'_>) {
     }
 }
 
-/// The note in Ink Free, each line on a ruled line.
+/// The note in Ink Free, each line on a ruled line. Text past the last ruled
+/// line is cut with an ellipsis.
 fn handwriting(ui: &Ui, look: &Look, card: &Card<'_>, inner: Rect, text: &str) {
     const LINE: f32 = 36.0;
     let rows = (inner.height() / LINE).floor().max(1.0) as usize;
@@ -284,14 +303,13 @@ fn handwriting(ui: &Ui, look: &Look, card: &Card<'_>, inner: Rect, text: &str) {
     format.line_height = Some(LINE);
     let mut job = LayoutJob::single_section(text.trim().to_owned(), format);
     job.wrap.max_width = inner.width();
+    job.wrap.max_rows = rows;
     let galley = ui.painter().layout_job(job);
     for row in 1..=rows {
         let y = inner.top() + LINE * row as f32;
         ui.painter().hline(inner.x_range(), y, Stroke::new(1.0, look.text_secondary.gamma_multiply(0.45)));
     }
-    // Lines past the card's last ruled line are cut off, like a full page.
-    let page = Rect::from_min_max(card.rect.min, Pos2::new(card.rect.right(), inner.top() + LINE * rows as f32 + 2.0));
-    ui.painter().with_clip_rect(page).galley(Pos2::new(inner.left() + 4.0, inner.top() - 4.0), galley, card.ink);
+    ui.painter().galley(Pos2::new(inner.left() + 4.0, inner.top() - 4.0), galley, card.ink);
 }
 
 /// Tall shelf cards: a photo filling the card, a big centred glyph, or the
