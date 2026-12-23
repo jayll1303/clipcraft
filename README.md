@@ -188,7 +188,10 @@ The window's size is kept too; switching theme starts from the theme's size.
 **Win+V.** Windows keeps Win+V for itself, so ClipCraft takes it with a
 low-level keyboard hook while the setting is on: V pressed with the Windows key
 never reaches Windows, and ClipCraft opens when the Windows key goes up.
-Win+Shift+V and other combinations still go to Windows. Nothing in Windows is
+Win+Shift+V and other combinations still go to Windows, and Win+Alt+V of Win+V
+Panel Tweaks still opens Windows' panel on its pinned items. In case
+Windows dropped the hook on an overloaded computer, ClipCraft installs it again
+when it has seen no key for ten seconds. Nothing in Windows is
 changed and no administrator rights are needed: Windows' own panel comes back
 as soon as the setting is off or ClipCraft quits or crashes. Windows does not
 pass keys to the hook while an app running as administrator has focus, so
