@@ -85,10 +85,15 @@ Click one and press the new keys: it works at once and is kept in the `settings`
 file. `Esc` cancels, and **Reset to …** goes back to the default.
 
 - **Keys.** A letter, a digit, F1–F24, an arrow, Space, Insert, Delete, Home,
-  End, PageUp or PageDown, with Ctrl, Alt, Shift or Win.
+  End, PageUp or PageDown, with Ctrl, Alt, Shift or Win. Digits are those above
+  the letters: ClipCraft refuses those of the number pad.
 - **Refused.** ClipCraft says why and keeps the previous shortcut if the new one
   is used by Windows, another app or ClipCraft itself, or would take a key that
-  apps need, such as `Ctrl+C` or a plain letter.
+  apps need, such as `Ctrl+C`, `Shift+Insert`, a plain letter, `Alt+Left` or
+  `Ctrl+Shift` with an arrow.
+- **Allowed, at a price.** The new shortcut stops doing what it did in other
+  apps. `Alt+Space` no longer opens a window's menu. On keyboard layouts with
+  AltGr, that key is `Ctrl+Alt`: `Ctrl+Alt+E` then no longer types `€`.
 - **Variables win.** While `CLIPCRAFT_HOTKEY` or `CLIPCRAFT_PINNED_HOTKEY` is set,
   it is used instead of the setting. Settings shows its shortcut greyed out with
   the variable's name. Remove the variable and restart ClipCraft to use the

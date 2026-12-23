@@ -128,6 +128,24 @@ impl Shortcuts {
         }
     }
 
+    /// Takes the shortcut wanted for `action`, or its spare one if another app
+    /// has the default; returns which. The error is about the wanted one.
+    fn take_wanted(&self, action: ShortcutAction, wanted: &Wanted) -> Result<(HotKey, String), String> {
+        let hotkey = wanted.hotkey.ok_or_else(|| format!("{} is not a shortcut.", wanted.shown))?;
+        let problem = match self.take(hotkey, &wanted.shown) {
+            Ok(()) => return Ok((hotkey, wanted.shown.clone())),
+            Err(problem) => problem,
+        };
+        let default = Wanted::from_settings(ShortcutAction::PasteNext.default_shortcut()).hotkey;
+        if action == ShortcutAction::PasteNext && wanted.hotkey == default {
+            let shown = pretty_shortcut(SPARE_NEXT);
+            if let Some(spare) = SPARE_NEXT.parse().ok().filter(|spare| self.take(*spare, &shown).is_ok()) {
+                return Ok((spare, shown));
+            }
+        }
+        Err(problem)
+    }
+
     /// Changes the shortcut of `action` at once. On an error, which is what to
     /// tell the user, the previous one keeps working.
     pub fn change(&mut self, action: ShortcutAction, shortcut: Shortcut) -> Result<(), String> {
@@ -140,7 +158,9 @@ impl Shortcuts {
         let wanted = Wanted::from_settings(shortcut);
         let hotkey = wanted.hotkey.ok_or_else(|| format!("{shortcut} is not a shortcut."))?;
         let index = action as usize;
-        if self.held[index].as_ref().is_some_and(|(held, _)| *held == hotkey) {
+        // The spare one may be held for the wanted one.
+        let unchanged = self.wanted[index].hotkey == Some(hotkey);
+        if self.held[index].as_ref().is_some_and(|(held, _)| unchanged || *held == hotkey) {
             self.wanted[index] = wanted;
             return Ok(());
         }
@@ -149,11 +169,11 @@ impl Shortcuts {
         if let Some(other) = ShortcutAction::ALL.into_iter().find(clash) {
             return Err(already_used(&wanted.shown, other));
         }
-        self.take(hotkey, &wanted.shown)?;
+        let (taken, shown) = self.take_wanted(action, &wanted)?;
         if action == ShortcutAction::PasteNext && self.held[index].is_none() {
             // It is free; no stack needs it yet.
-            self.give_back(hotkey);
-        } else if let Some((old, _)) = self.held[index].replace((hotkey, wanted.shown.clone())) {
+            self.give_back(taken);
+        } else if let Some((old, _)) = self.held[index].replace((taken, shown)) {
             self.give_back(old);
         }
         self.wanted[index] = wanted;
@@ -172,12 +192,7 @@ impl Shortcuts {
         if self.held[index].is_some() {
             return;
         }
-        let wanted = &self.wanted[index];
-        let default = Wanted::from_settings(ShortcutAction::PasteNext.default_shortcut());
-        let spare = SPARE_NEXT.parse().ok().filter(|_| wanted.hotkey == default.hotkey);
-        self.held[index] = [(wanted.hotkey, wanted.shown.clone()), (spare, pretty_shortcut(SPARE_NEXT))]
-            .into_iter()
-            .find_map(|(hotkey, shown)| hotkey.filter(|hotkey| self.take(*hotkey, &shown).is_ok()).map(|h| (h, shown)));
+        self.held[index] = self.take_wanted(ShortcutAction::PasteNext, &self.wanted[index]).ok();
     }
 
     /// What the shortcut that Windows reported does.
@@ -361,6 +376,34 @@ pub mod tests {
         assert_eq!(shortcuts.working(next), Some("Ctrl+Alt+Shift+N"));
         let problem = shortcuts.change(ShortcutAction::OpenWindow, shortcut(super::SPARE_NEXT)).unwrap_err();
         assert!(problem.contains("“Paste the next stack entry”"), "{problem}");
+    }
+
+    #[test]
+    fn the_stacks_shortcut_goes_back_to_the_default_while_another_app_has_it() {
+        let next = ShortcutAction::PasteNext;
+        for stack_active in [false, true] {
+            let windows = FakeWindows::default();
+            let (mut shortcuts, _) = started(&windows, &Settings::default(), &[]);
+            shortcuts.change(next, shortcut("ctrl+shift+KeyM")).unwrap();
+            shortcuts.hold_next(stack_active);
+            windows.give_away("ctrl+alt+KeyN");
+
+            shortcuts.change(next, next.default_shortcut()).unwrap();
+            assert_eq!(shortcuts.info()[next as usize].shown, "Ctrl+Alt+N");
+            if !stack_active {
+                assert!(windows.holds(&[OPEN, PINNED]), "nothing is held without a stack");
+                shortcuts.hold_next(true);
+            }
+            assert!(windows.holds(&[OPEN, PINNED, super::SPARE_NEXT]));
+            shortcuts.change(next, next.default_shortcut()).unwrap();
+            assert_eq!(shortcuts.working(next), Some("Ctrl+Alt+Shift+N"), "again changes nothing");
+
+            shortcuts.change(next, shortcut("ctrl+shift+KeyM")).unwrap();
+            windows.give_away(super::SPARE_NEXT);
+            let problem = shortcuts.change(next, next.default_shortcut()).unwrap_err();
+            assert!(problem.starts_with("Ctrl+Alt+N is already used"), "{problem}");
+            assert!(windows.holds(&[OPEN, PINNED, "ctrl+shift+KeyM"]), "neither is free: the previous one stays");
+        }
     }
 
     #[test]

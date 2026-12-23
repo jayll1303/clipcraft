@@ -84,6 +84,11 @@ impl Shortcut {
         Shortcut { ctrl, alt, shift, ..self }
     }
 
+    /// Whether the key is a digit above the letters.
+    pub fn is_digit(self) -> bool {
+        KEYS[usize::from(self.key)].0.starts_with("Digit")
+    }
+
     /// Reads `ctrl+alt+KeyV`. `None` if it is not a shortcut or is one that
     /// ClipCraft refuses.
     pub fn parse(text: &str) -> Option<Shortcut> {
@@ -131,12 +136,25 @@ impl Shortcut {
             Some(format!("{self} would no longer work in other apps. Add Ctrl, Alt or Win."))
         } else if self.ctrl && !(self.alt || self.shift || self.win || function_key) {
             Some(format!("{self} belongs to the app you are using. Add Alt, Shift or Win."))
-        } else if self.alt && !(self.ctrl || self.shift || self.win) && key == "F4" {
-            Some("Alt+F4 closes windows. Choose another shortcut.".into())
-        } else if self.alt && !(self.ctrl || self.shift || self.win) && key.parse::<u8>().is_ok_and(|n| n > 0) {
-            Some(format!("{self} already pastes an entry in ClipCraft's window. Choose another shortcut."))
         } else {
-            None
+            self.use_in_apps(key).map(|used| format!("{self} {used}. Choose another shortcut."))
+        }
+    }
+
+    /// What this shortcut does in most apps, or in ClipCraft's own window, if
+    /// people would miss it.
+    fn use_in_apps(self, key: &str) -> Option<&'static str> {
+        match (self.ctrl, self.alt, self.shift, self.win, key) {
+            (false, true, false, false, "F4") => Some("closes windows"),
+            (true, false, false, false, "F4") => Some("closes tabs and documents"),
+            (false, true, false, false, "Left" | "Right") => Some("goes back or forward in browsers and folders"),
+            (true, false, true, false, "Left" | "Right" | "Up" | "Down" | "Home" | "End") => {
+                Some("selects text in other apps")
+            }
+            (false, true, false, false, _) if key.parse::<u8>().is_ok_and(|n| n > 0) => {
+                Some("already pastes an entry in ClipCraft's window")
+            }
+            _ => None,
         }
     }
 }
@@ -188,12 +206,24 @@ mod tests {
             (of(false, false, false, true, "E"), "Win+E belongs to Windows"),
             (of(false, true, false, false, "F4"), "Alt+F4 closes windows"),
             (of(false, true, false, false, "1"), "Alt+1 already pastes"),
+            (of(true, false, false, false, "F4"), "Ctrl+F4 closes tabs"),
+            (of(false, true, false, false, "Left"), "Alt+Left goes back"),
+            (of(false, true, false, false, "Right"), "Alt+Right goes back or forward"),
+            (of(true, false, true, false, "Left"), "Ctrl+Shift+Left selects text"),
+            (of(true, false, true, false, "Right"), "selects text"),
+            (of(true, false, true, false, "Up"), "selects text"),
+            (of(true, false, true, false, "Down"), "selects text"),
+            (of(true, false, true, false, "Home"), "selects text"),
+            (of(true, false, true, false, "End"), "selects text"),
         ] {
             let problem = shortcut.problem().unwrap_or_else(|| panic!("{shortcut} is allowed"));
             assert!(problem.contains(reason), "{problem}");
             assert_eq!(Shortcut::parse(&shortcut.to_text()), None, "{shortcut}");
         }
         for text in ["ctrl+shift+KeyV", "alt+KeyV", "alt+Digit0", "super+alt+KeyV", "ctrl+F9", "F13", "alt+Space"] {
+            assert!(Shortcut::parse(text).is_some(), "{text}");
+        }
+        for text in ["ctrl+alt+Left", "alt+Up", "ctrl+shift+PageUp", "ctrl+shift+F4", "ctrl+alt+KeyE", "alt+shift+Insert"] {
             assert!(Shortcut::parse(text).is_some(), "{text}");
         }
     }

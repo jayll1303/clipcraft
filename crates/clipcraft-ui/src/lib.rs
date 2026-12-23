@@ -523,6 +523,7 @@ impl HistoryPanel {
         let mut problem = None;
         let mut cancelled = false;
         ui.input_mut(|input| {
+            let held = input.modifiers;
             input.events.retain(|event| {
                 match event {
                     Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if modifiers.is_none() => cancelled = true,
@@ -534,9 +535,14 @@ impl HistoryPanel {
                             }
                         }
                     }
-                    // Ctrl+X, Ctrl+C and Ctrl+V arrive as these.
                     Event::Cut | Event::Copy | Event::Paste(_) | Event::PasteImage(_) => {
-                        problem = Some("Cut, copy and paste belong to the app you are using. Choose another shortcut.");
+                        match clipboard_shortcut(event, held) {
+                            Some(shortcut) => actions.push(PanelAction::SetShortcut(action, shortcut)),
+                            None => {
+                                problem =
+                                    Some("Cut, copy and paste belong to the app you are using. Choose another shortcut.");
+                            }
+                        }
                     }
                     Event::Key { .. } | Event::Text(_) | Event::Ime(_) => {}
                     _ => return true,
@@ -793,6 +799,20 @@ fn pressed_shortcut(key: Key, physical_key: Option<Key>, modifiers: Modifiers) -
     let digit = physical_key.filter(|key| matches!(key.name().as_bytes(), [b'0'..=b'9']));
     let shortcut = Shortcut::key(key.name()).or_else(|| Shortcut::key(digit?.name()))?;
     Some(shortcut.with(modifiers.ctrl, modifiers.alt, modifiers.shift))
+}
+
+/// The shortcut behind a cut, copy or paste event. Not only Ctrl+X, Ctrl+C and
+/// Ctrl+V arrive as these, but also Delete with Shift and Insert with Ctrl or
+/// Shift, whatever else is held. `None` for a plain cut, copy or paste, which
+/// includes Ctrl+Insert, as it looks the same as Ctrl+C.
+fn clipboard_shortcut(event: &Event, held: Modifiers) -> Option<Shortcut> {
+    let key = match event {
+        Event::Cut if held.shift => "Delete",
+        Event::Copy if held.ctrl && (held.alt || held.shift) => "Insert",
+        Event::Paste(_) | Event::PasteImage(_) if held.shift => "Insert",
+        _ => return None,
+    };
+    Some(Shortcut::key(key)?.with(held.ctrl, held.alt, held.shift))
 }
 
 fn search_font(look: &Look) -> egui::FontId {
@@ -1389,6 +1409,37 @@ mod tests {
             assert_eq!(headless.panel.recording(), None);
             assert_eq!(headless.panel.query, "", "nothing was typed");
             assert_eq!(headless.frames(vec![key(Key::Enter, Modifiers::NONE)]).0, [PanelAction::Paste(7)]);
+        }
+    }
+
+    #[test]
+    fn insert_and_delete_can_be_chosen_although_they_arrive_as_cut_copy_or_paste() {
+        let (ctrl, alt, shift) = (Modifiers::COMMAND | Modifiers::CTRL, Modifiers::ALT, Modifiers::SHIFT);
+        let paste = Event::Paste("x".into());
+        for (event, held, wanted) in [
+            (Event::Cut, ctrl | shift, Some("Delete")),
+            (Event::Cut, alt | shift, Some("Delete")),
+            // The app adds the Windows key, or refuses it.
+            (Event::Cut, shift, Some("Delete")),
+            (Event::Copy, ctrl | alt, Some("Insert")),
+            (Event::Copy, ctrl | shift, Some("Insert")),
+            (Event::Copy, ctrl | alt | shift, Some("Insert")),
+            (paste.clone(), alt | shift, Some("Insert")),
+            (paste.clone(), shift, Some("Insert")),
+            (Event::Cut, ctrl, None),
+            (Event::Copy, ctrl, None),
+            (paste, ctrl, None),
+        ] {
+            let mut headless = Headless::new(ThemeId::default(), entry("hello"));
+            headless.panel.record_shortcut(ShortcutAction::OpenWindow);
+            let (actions, texts) = headless.frames(vec![Event::ModifiersChanged(held), event.clone()]);
+            let set = |name| {
+                let shortcut = Shortcut::key(name).unwrap().with(held.ctrl, held.alt, held.shift);
+                PanelAction::SetShortcut(ShortcutAction::OpenWindow, shortcut)
+            };
+            assert_eq!(actions, wanted.map(set).into_iter().collect::<Vec<_>>(), "{event:?} {held:?}");
+            let refused = texts.iter().any(|(text, _)| text.starts_with("Cut, copy and paste"));
+            assert_eq!(refused, wanted.is_none(), "{event:?} {held:?}");
         }
     }
 

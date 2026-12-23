@@ -24,7 +24,7 @@ use clipcraft_core::{Captured, Entry, PasteAs, PasteStack, Retention, Settings, 
 use clipcraft_platform::{Startup, SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
-use clipcraft_win_v::{WinV, modifiers_held, win_held};
+use clipcraft_win_v::{WinV, modifiers_held, numpad_digit_held, win_held};
 use eframe::egui::{self, ViewportCommand};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use shortcuts::{Registrar, Shortcuts};
@@ -140,6 +140,7 @@ fn main() -> eframe::Result {
                 shortcuts,
                 shortcut_problems,
                 win_held,
+                numpad_digit_held,
                 win_v,
                 startup: Startup::new(),
                 instance,
@@ -195,6 +196,9 @@ fn open_store() -> Result<Option<(Store, instance::Primary, PathBuf)>, String> {
     Ok(Some((store, primary, dir)))
 }
 
+/// Why shortcuts that arrive from Windows in another form are refused.
+const ALT_F4_REFUSED: &str = "Alt+F4 closes windows. Choose another shortcut.";
+const NUMBER_PAD_REFUSED: &str = "Digits of the number pad cannot be used. Press one above the letters.";
 const THEME_FILE: &str = "theme";
 
 /// The theme saved last time, or the default one.
@@ -272,6 +276,9 @@ struct Parts {
     shortcut_problems: Option<String>,
     /// Whether a Windows key is down.
     win_held: fn() -> bool,
+    /// Whether a digit of the number pad is down, which egui reports as the
+    /// digit above the letters.
+    numpad_digit_held: fn() -> bool,
     win_v: WinV,
     startup: Startup,
     instance: instance::PrimaryGuard,
@@ -288,6 +295,9 @@ struct ClipCraft {
     tray: Option<tray::Tray>,
     shortcuts: Shortcuts,
     win_held: fn() -> bool,
+    /// Whether a digit of the number pad is down, which egui reports as the
+    /// digit above the letters.
+    numpad_digit_held: fn() -> bool,
     /// Win+V opening ClipCraft instead of Windows' panel, when turned on.
     win_v: WinV,
     /// Whether Windows starts ClipCraft at sign-in.
@@ -328,6 +338,7 @@ impl ClipCraft {
             tray: parts.tray,
             shortcuts: parts.shortcuts,
             win_held: parts.win_held,
+            numpad_digit_held: parts.numpad_digit_held,
             win_v: parts.win_v,
             startup: parts.startup,
             _instance: parts.instance,
@@ -624,8 +635,12 @@ impl ClipCraft {
                 Ok(())
             }
             PanelAction::SetShortcut(action, mut shortcut) => {
-                shortcut.win = (self.win_held)();
-                self.change_shortcut(ctx, action, shortcut);
+                if shortcut.is_digit() && (self.numpad_digit_held)() {
+                    self.panel.refuse_shortcut(NUMBER_PAD_REFUSED.into());
+                } else {
+                    shortcut.win = (self.win_held)();
+                    self.change_shortcut(ctx, action, shortcut);
+                }
                 Ok(())
             }
             PanelAction::ResetShortcut(action) => {
@@ -761,7 +776,11 @@ impl eframe::App for ClipCraft {
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hide(ctx);
+            match self.recording() {
+                // Windows turns Alt+F4 into this; the window never gets the keys.
+                Some(_) => self.panel.refuse_shortcut(ALT_F4_REFUSED.into()),
+                None => self.hide(ctx),
+            }
         }
         if let Some((id, paste_as)) = self.pending_paste {
             if ctx.input(|i| i.modifiers.any()) {
@@ -851,6 +870,7 @@ mod tests {
             shortcuts: Shortcuts::new(None, &settings, |_| None),
             shortcut_problems: None,
             win_held: || false,
+            numpad_digit_held: || false,
             win_v: WinV::new(|| {}),
             startup: Startup::at(&startup_key(&dir), &dir.join("clipcraft.exe")),
             instance: instance::claim(&dir).unwrap().unwrap().serve(sender),
@@ -1065,6 +1085,9 @@ mod tests {
         assert!(windows.holds(&["ctrl+alt+KeyV", "ctrl+alt+shift+KeyV"]));
         assert_eq!(super::load_settings(&dir).open_shortcut, ShortcutAction::OpenWindow.default_shortcut());
 
+        app.numpad_digit_held = || true;
+        record(&mut app, "1");
+        assert!(app.recording().is_some(), "a digit of the number pad would not work");
         app.win_held = || true;
         record(&mut app, "J");
         assert!(app.recording().is_none());
@@ -1077,6 +1100,29 @@ mod tests {
         app.handle_action(&ctx, PanelAction::ResetShortcut(ShortcutAction::OpenWindow));
         assert!(windows.holds(&["ctrl+alt+KeyV", "ctrl+alt+shift+KeyV"]));
         assert_eq!(super::load_settings(&dir), app.panel.settings());
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_the_window_hides_it_unless_it_waits_for_a_shortcut() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "close");
+        let close = |app: &mut ClipCraft| {
+            let mut input = RawInput::default();
+            input.viewports.entry(ViewportId::ROOT).or_default().events.push(eframe::egui::ViewportEvent::Close);
+            let mut output = ctx.run_logic(&input, |ctx| app.logic(ctx, &mut eframe::Frame::_new_kittest()));
+            output.viewport_commands.remove(&ViewportId::ROOT).unwrap_or_default()
+        };
+        app.visible = true;
+        app.handle_action(&ctx, PanelAction::RecordShortcut(ShortcutAction::OpenWindow));
+        let commands = close(&mut app);
+        assert!(commands.contains(&ViewportCommand::CancelClose));
+        assert!(app.visible && app.recording().is_some(), "Alt+F4 is refused like any other shortcut");
+
+        app.panel.stop_recording();
+        assert!(close(&mut app).contains(&ViewportCommand::CancelClose));
+        assert!(!app.visible);
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }
