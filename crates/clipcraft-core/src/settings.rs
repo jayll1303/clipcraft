@@ -2,6 +2,8 @@
 //! history. Unknown keys and unreadable values fall back to the defaults, so
 //! an old or hand-edited file never stops ClipCraft from starting.
 
+use crate::{Shortcut, ShortcutAction};
+
 /// Longest label kept, in characters, as in Win+V Panel Tweaks.
 pub const MAX_LABEL_CHARS: usize = 160;
 
@@ -31,6 +33,10 @@ pub struct Settings {
     /// Win+V opens ClipCraft instead of Windows' clipboard panel while
     /// ClipCraft runs.
     pub win_v: bool,
+    /// Shortcuts that work in any app; see [`Settings::shortcut`].
+    pub open_shortcut: Shortcut,
+    pub pinned_shortcut: Shortcut,
+    pub next_shortcut: Shortcut,
     /// The window's size in points when it was last hidden; `None` uses the
     /// theme's size.
     pub window_size: Option<(f32, f32)>,
@@ -47,6 +53,9 @@ impl Default for Settings {
             content_scale: 100,
             include_browser_private: false,
             win_v: false,
+            open_shortcut: ShortcutAction::OpenWindow.default_shortcut(),
+            pinned_shortcut: ShortcutAction::OpenPinned.default_shortcut(),
+            next_shortcut: ShortcutAction::PasteNext.default_shortcut(),
             window_size: None,
         }
     }
@@ -71,6 +80,9 @@ impl Settings {
                 "content_scale" => set(&mut settings.content_scale, value.parse().ok()),
                 "include_browser_private" => set(&mut settings.include_browser_private, parse_bool(value)),
                 "win_v" => set(&mut settings.win_v, parse_bool(value)),
+                "open_shortcut" => set(&mut settings.open_shortcut, Shortcut::parse(value)),
+                "pinned_shortcut" => set(&mut settings.pinned_shortcut, Shortcut::parse(value)),
+                "next_shortcut" => set(&mut settings.next_shortcut, Shortcut::parse(value)),
                 "window_width" => width = value.parse::<f32>().ok(),
                 "window_height" => height = value.parse::<f32>().ok(),
                 _ => {}
@@ -84,7 +96,8 @@ impl Settings {
     pub fn to_text(&self) -> String {
         let mut text = format!(
             "quick_paste = {}\nmin_text_lines = {}\nmax_text_lines = {}\nmin_visible_items = {}\n\
-             max_visible_items = {}\ncontent_scale = {}\ninclude_browser_private = {}\nwin_v = {}\n",
+             max_visible_items = {}\ncontent_scale = {}\ninclude_browser_private = {}\nwin_v = {}\n\
+             open_shortcut = {}\npinned_shortcut = {}\nnext_shortcut = {}\n",
             self.quick_paste,
             self.min_text_lines,
             self.max_text_lines,
@@ -93,11 +106,30 @@ impl Settings {
             self.content_scale,
             self.include_browser_private,
             self.win_v,
+            self.open_shortcut.to_text(),
+            self.pinned_shortcut.to_text(),
+            self.next_shortcut.to_text(),
         );
         if let Some((width, height)) = self.window_size {
             text.push_str(&format!("window_width = {width:.0}\nwindow_height = {height:.0}\n"));
         }
         text
+    }
+
+    pub fn shortcut(&self, action: ShortcutAction) -> Shortcut {
+        match action {
+            ShortcutAction::OpenWindow => self.open_shortcut,
+            ShortcutAction::OpenPinned => self.pinned_shortcut,
+            ShortcutAction::PasteNext => self.next_shortcut,
+        }
+    }
+
+    pub fn set_shortcut(&mut self, action: ShortcutAction, shortcut: Shortcut) {
+        match action {
+            ShortcutAction::OpenWindow => self.open_shortcut = shortcut,
+            ShortcutAction::OpenPinned => self.pinned_shortcut = shortcut,
+            ShortcutAction::PasteNext => self.next_shortcut = shortcut,
+        }
     }
 
     /// Keeps every value in range. A maximum below its minimum becomes the
@@ -140,6 +172,7 @@ pub fn limit_label(label: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{MAX_LABEL_CHARS, Settings, limit_label};
+    use crate::{Shortcut, ShortcutAction};
 
     #[test]
     fn round_trips_through_text() {
@@ -152,6 +185,9 @@ mod tests {
             content_scale: 125,
             include_browser_private: true,
             win_v: true,
+            open_shortcut: Shortcut::parse("ctrl+shift+KeyV").unwrap(),
+            pinned_shortcut: Shortcut::parse("super+alt+KeyP").unwrap(),
+            next_shortcut: Shortcut::parse("F13").unwrap(),
             window_size: Some((640.0, 720.0)),
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
@@ -163,6 +199,17 @@ mod tests {
         let text = "# comment\nquick_paste = maybe\nnope\ncolour = red\ncontent_scale = big\nwindow_width = 500\n";
         assert_eq!(Settings::parse(text), Settings::default());
         assert!(!Settings::parse("quick_paste = off # inline").quick_paste);
+    }
+
+    #[test]
+    fn a_file_from_before_shortcuts_could_be_changed_still_loads() {
+        let settings = Settings::parse("quick_paste = false\nwin_v = true\nwindow_width = 600\nwindow_height = 700\n");
+        assert_eq!((settings.quick_paste, settings.win_v, settings.window_size), (false, true, Some((600.0, 700.0))));
+        for action in ShortcutAction::ALL {
+            assert_eq!(settings.shortcut(action), action.default_shortcut());
+        }
+        let refused = Settings::parse("open_shortcut = ctrl+KeyV\nnext_shortcut = nonsense\n");
+        assert_eq!(refused, Settings::default());
     }
 
     #[test]

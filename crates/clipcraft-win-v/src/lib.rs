@@ -157,6 +157,12 @@ pub fn modifiers_held() -> bool {
     imp::modifiers_held()
 }
 
+/// Whether a Windows key is held down in any app. Always false on other
+/// systems.
+pub fn win_held() -> bool {
+    imp::win_held()
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
@@ -263,7 +269,11 @@ mod imp {
     }
 
     pub fn modifiers_held() -> bool {
-        [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(held)
+        win_held() || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(held)
+    }
+
+    pub fn win_held() -> bool {
+        held(VK_LWIN) || held(VK_RWIN)
     }
 
     /// Sends key events marked as the hook's own.
@@ -343,6 +353,10 @@ mod imp {
     }
 
     pub fn modifiers_held() -> bool {
+        false
+    }
+
+    pub fn win_held() -> bool {
         false
     }
 }

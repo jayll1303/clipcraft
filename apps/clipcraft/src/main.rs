@@ -1,10 +1,9 @@
 //! ClipCraft: keeps a local clipboard history of text, colours and images and
 //! pastes any entry back from a keyboard-first window.
 //!
-//! Options: `--hidden` starts in the tray. `CLIPCRAFT_HOTKEY` overrides the
-//! global shortcut (default `ctrl+alt+KeyV`), `CLIPCRAFT_PINNED_HOTKEY` the
-//! one that opens the Pinned tab (default `ctrl+alt+shift+KeyV`, empty
-//! turns it off), `CLIPCRAFT_DATA_DIR` the folder of the history database. The chosen
+//! Options: `--hidden` starts in the tray. `CLIPCRAFT_HOTKEY` sets the shortcut
+//! that opens the window instead of the settings, `CLIPCRAFT_PINNED_HOTKEY` the
+//! one that opens the Pinned tab (empty turns it off), `CLIPCRAFT_DATA_DIR` the folder of the history database. The chosen
 //! theme is kept in a `theme` file and the other settings in a `settings`
 //! file next to the history.
 
@@ -12,6 +11,7 @@
 
 mod app_icon;
 mod instance;
+mod shortcuts;
 mod tray;
 
 use std::path::PathBuf;
@@ -20,22 +20,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clipcraft_core::{Captured, Entry, PasteAs, PasteStack, Retention, Settings, Tab};
+use clipcraft_core::{Captured, Entry, PasteAs, PasteStack, Retention, Settings, Shortcut, ShortcutAction, Tab, WIN_V_REFUSED};
 use clipcraft_platform::{Startup, SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
-use clipcraft_win_v::{WinV, modifiers_held};
+use clipcraft_win_v::{WinV, modifiers_held, win_held};
 use eframe::egui::{self, ViewportCommand};
-use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use shortcuts::{Registrar, Shortcuts};
 
-const DEFAULT_HOTKEY: &str = "ctrl+alt+KeyV";
-/// Opens the window on the Pinned tab, as Win+Alt+V does in Win+V Panel
-/// Tweaks. That mod keeps Win+Alt+V, so ClipCraft adds Shift to its own.
-const DEFAULT_PINNED_HOTKEY: &str = "ctrl+alt+shift+KeyV";
-/// Paste the stack's next entry; the first one that is free is taken from
-/// other apps only while a stack is active. Ctrl+V itself is never taken.
-const NEXT_HOTKEYS: [&str; 2] = ["ctrl+alt+KeyN", "ctrl+alt+shift+KeyN"];
 /// Time for the previous app to take focus back before Ctrl+V is pressed.
 const PASTE_DELAY: Duration = Duration::from_millis(120);
 
@@ -53,6 +46,10 @@ pub enum AppEvent {
     /// Shows the window on the tab, or hides it if it already shows that tab.
     ToggleWindow(Tab),
     ShowWindow,
+    /// One of ClipCraft's shortcuts was pressed; holds the id Windows reported.
+    Shortcut(u32),
+    /// Win+V was pressed while ClipCraft has it.
+    WinV,
     /// Paste the stack's next entry.
     PasteNext,
     /// The paste of a stack's entry is over.
@@ -89,15 +86,11 @@ fn main() -> eframe::Result {
         }
     };
     // The manager must live on the thread that runs the event loop.
-    let hotkeys = GlobalHotKeyManager::new().ok();
-    let hotkey_text = std::env::var("CLIPCRAFT_HOTKEY").unwrap_or_else(|_| DEFAULT_HOTKEY.to_owned());
-    let hotkey_result = register_hotkey(hotkeys.as_ref(), &hotkey_text);
-    let pinned_text = std::env::var("CLIPCRAFT_PINNED_HOTKEY").unwrap_or_else(|_| DEFAULT_PINNED_HOTKEY.to_owned());
-    let pinned_result =
-        (!pinned_text.trim().is_empty()).then(|| register_hotkey(hotkeys.as_ref(), &pinned_text));
-
+    let hotkeys = GlobalHotKeyManager::new().ok().map(|manager| Box::new(manager) as Box<dyn Registrar>);
     let theme = load_theme(&dir);
     let settings = load_settings(&dir);
+    let mut shortcuts = Shortcuts::new(hotkeys, &settings, |name| std::env::var(name).ok());
+    let shortcut_problems = shortcuts.start();
     let (theme_size, min_size) = theme.window_size();
     let size = settings.window_size.map_or(theme_size, |(w, h)| egui::vec2(w, h).max(min_size));
     let mut viewport = egui::ViewportBuilder::default()
@@ -124,46 +117,19 @@ fn main() -> eframe::Result {
             let (sender, receiver) = channel();
             let events = EventSender { sender, ctx: cc.egui_ctx.clone() };
             let instance = primary.serve(events.clone());
-            let shortcut = pretty_shortcut(&hotkey_text);
-            let mut routes = Vec::new();
-            let mut problems = Vec::new();
-            match &hotkey_result {
-                Ok(hotkey) => routes.push((hotkey.id(), Tab::All)),
-                Err(_) => problems.push(format!(
-                    "{shortcut} is already used by another app, so ClipCraft opens from the tray icon. \
-                     Set CLIPCRAFT_HOTKEY (for example ctrl+shift+KeyV) to choose another shortcut."
-                )),
-            }
-            match &pinned_result {
-                Some(Ok(hotkey)) => routes.push((hotkey.id(), Tab::Pinned)),
-                Some(Err(_)) => problems.push(format!(
-                    "{} is already used by another app, so it cannot open the Pinned tab. \
-                     Set CLIPCRAFT_PINNED_HOTKEY to another shortcut, or to nothing to turn it off.",
-                    pretty_shortcut(&pinned_text)
-                )),
-                None => {}
-            }
-            let next_ids = NEXT_HOTKEYS.map(|text| text.parse::<HotKey>().ok().map(|hotkey| hotkey.id()));
             let on_hotkey = events.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-                if event.state != HotKeyState::Pressed {
-                    return;
-                }
-                if let Some((_, tab)) = routes.iter().find(|(id, _)| *id == event.id) {
-                    on_hotkey.send(AppEvent::ToggleWindow(*tab));
-                } else if next_ids.contains(&Some(event.id)) {
-                    on_hotkey.send(AppEvent::PasteNext);
+                if event.state == HotKeyState::Pressed {
+                    on_hotkey.send(AppEvent::Shortcut(event.id));
                 }
             }));
-            let hotkey_status = (!problems.is_empty()).then(|| problems.join(" "));
             let clipboard = SystemClipboard::new();
             clipboard.set_include_browser_private(settings.include_browser_private);
             let on_win_v = events.clone();
-            let win_v = WinV::new(move || on_win_v.send(AppEvent::ToggleWindow(Tab::All)));
+            let win_v = WinV::new(move || on_win_v.send(AppEvent::WinV));
             let on_capture = events.clone();
             clipboard.watch(move |captured| on_capture.send(AppEvent::Captured(captured)));
             let tray = tray::Tray::create(&events, theme).map_err(|e| eprintln!("ClipCraft tray: {e}")).ok();
-            let shortcut = hotkey_result.is_ok().then_some(shortcut);
             let parts = Parts {
                 store,
                 clipboard,
@@ -171,9 +137,9 @@ fn main() -> eframe::Result {
                 sender: events,
                 press_paste: press_paste_once_keys_are_up,
                 tray,
-                hotkeys,
-                hotkey_status,
-                shortcut,
+                shortcuts,
+                shortcut_problems,
+                win_held,
                 win_v,
                 startup: Startup::new(),
                 instance,
@@ -255,22 +221,6 @@ fn zoom_of(settings: &Settings) -> f32 {
     f32::from(settings.content_scale) / 100.0
 }
 
-/// "ctrl+alt+KeyV" as people write it: "Ctrl+Alt+V".
-fn pretty_shortcut(text: &str) -> String {
-    text.split('+')
-        .map(|part| {
-            let part = part.trim();
-            if part.eq_ignore_ascii_case("super") || part.eq_ignore_ascii_case("win") {
-                return "Win".to_owned();
-            }
-            let key = part.strip_prefix("Key").or_else(|| part.strip_prefix("Digit")).unwrap_or(part);
-            let mut chars = key.chars();
-            chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
 /// Where to put the window so it opens next to the pointer and stays on the
 /// pointer's screen, in points.
 fn position_near(pointer: egui::Pos2, window: egui::Vec2, screen: Option<egui::Vec2>) -> egui::Pos2 {
@@ -286,18 +236,6 @@ fn position_near(pointer: egui::Pos2, window: egui::Vec2, screen: Option<egui::V
         pos.x = pos.x.clamp(GAP, (screen.x - window.x - GAP).max(GAP));
     }
     pos
-}
-
-fn register_hotkey(manager: Option<&GlobalHotKeyManager>, text: &str) -> Result<HotKey, String> {
-    let manager = manager.ok_or("Global shortcuts are unavailable; use the tray icon.")?;
-    let hotkey: HotKey = text.parse().map_err(|e| format!("Shortcut {text:?} is not valid: {e}"))?;
-    manager.register(hotkey).map_err(|e| format!("Shortcut {text:?} is taken: {e}"))?;
-    Ok(hotkey)
-}
-
-/// Takes the shortcut that pastes the stack's next entry.
-fn register_next_hotkey(manager: Option<&GlobalHotKeyManager>) -> Option<(HotKey, String)> {
-    NEXT_HOTKEYS.iter().find_map(|text| Some((register_hotkey(manager, text).ok()?, pretty_shortcut(text))))
 }
 
 /// Presses Ctrl+V in the app with keyboard focus, once the shortcut that asked
@@ -329,9 +267,11 @@ struct Parts {
     /// Pastes in the app with keyboard focus; blocks until it has.
     press_paste: fn(),
     tray: Option<tray::Tray>,
-    hotkeys: Option<GlobalHotKeyManager>,
-    hotkey_status: Option<String>,
-    shortcut: Option<String>,
+    shortcuts: Shortcuts,
+    /// What to tell the user about shortcuts that do not work.
+    shortcut_problems: Option<String>,
+    /// Whether a Windows key is down.
+    win_held: fn() -> bool,
     win_v: WinV,
     startup: Startup,
     instance: instance::PrimaryGuard,
@@ -346,10 +286,8 @@ struct ClipCraft {
     clipboard: SystemClipboard,
     events: Receiver<AppEvent>,
     tray: Option<tray::Tray>,
-    /// Kept alive so the shortcuts stay registered.
-    hotkeys: Option<GlobalHotKeyManager>,
-    /// The registered shortcut that opens the window, for the empty state.
-    shortcut: Option<String>,
+    shortcuts: Shortcuts,
+    win_held: fn() -> bool,
     /// Win+V opening ClipCraft instead of Windows' panel, when turned on.
     win_v: WinV,
     /// Whether Windows starts ClipCraft at sign-in.
@@ -371,8 +309,6 @@ struct ClipCraft {
     pending_paste: Option<(i64, PasteAs)>,
     /// Entries to paste one by one; gone when the app quits.
     stack: PasteStack,
-    /// The shortcut that pastes the next one, while the stack is active.
-    next_hotkey: Option<(HotKey, String)>,
     /// A stack's entry is being pasted; another must not replace it on the
     /// clipboard yet.
     pasting_next: bool,
@@ -390,8 +326,8 @@ impl ClipCraft {
             clipboard: parts.clipboard,
             events: parts.events,
             tray: parts.tray,
-            hotkeys: parts.hotkeys,
-            shortcut: parts.shortcut,
+            shortcuts: parts.shortcuts,
+            win_held: parts.win_held,
             win_v: parts.win_v,
             startup: parts.startup,
             _instance: parts.instance,
@@ -404,7 +340,6 @@ impl ClipCraft {
             was_focused: false,
             pending_paste: None,
             stack: PasteStack::default(),
-            next_hotkey: None,
             pasting_next: false,
             next_presses: 0,
             sender: parts.sender,
@@ -414,12 +349,12 @@ impl ClipCraft {
         app.panel.set_theme(ctx, parts.theme);
         app.panel.set_settings(parts.settings);
         ctx.set_zoom_factor(zoom_of(&parts.settings));
-        app.panel.set_status(parts.hotkey_status);
+        app.panel.set_status(parts.shortcut_problems);
         if parts.settings.win_v {
             let taken = app.win_v.set_enabled(true);
             app.report("Could not take over Win+V", taken);
         }
-        app.show_shortcut();
+        app.show_shortcuts();
         app.panel.set_startup(app.startup.state());
         app.panel.reset_for_show(Tab::All);
         app.prune();
@@ -442,18 +377,11 @@ impl ClipCraft {
     /// Shows the stack in the panel, and holds its shortcut only while the
     /// stack is active.
     fn show_stack(&mut self) {
-        if self.stack.is_active() {
-            if self.next_hotkey.is_none() {
-                self.next_hotkey = register_next_hotkey(self.hotkeys.as_ref());
-            }
-        } else {
+        if !self.stack.is_active() {
             self.next_presses = 0;
-            if let (Some((hotkey, _)), Some(manager)) = (self.next_hotkey.take(), &self.hotkeys) {
-                let released = manager.unregister(hotkey);
-                self.report("Could not give the stack's shortcut back", released);
-            }
         }
-        let shortcut = self.next_hotkey.as_ref().map(|(_, text)| text.clone());
+        self.shortcuts.hold_next(self.stack.is_active());
+        let shortcut = self.shortcuts.working(ShortcutAction::PasteNext).map(str::to_owned);
         self.panel.set_stack(self.stack.clone(), shortcut);
     }
 
@@ -530,10 +458,51 @@ impl ClipCraft {
         }
     }
 
-    /// Names the shortcut that opens ClipCraft in the empty state.
-    fn show_shortcut(&mut self) {
-        let shortcut = if self.win_v.is_enabled() { Some("Win+V".to_owned()) } else { self.shortcut.clone() };
+    /// Shows the shortcuts in Settings, and in the empty state the one that
+    /// opens ClipCraft.
+    fn show_shortcuts(&mut self) {
+        let working = self.shortcuts.working(ShortcutAction::OpenWindow);
+        let shortcut = if self.win_v.is_enabled() { Some("Win+V") } else { working }.map(str::to_owned);
         self.panel.set_shortcut(shortcut);
+        self.panel.set_shortcuts(self.shortcuts.info());
+    }
+
+    /// Applies and saves a changed shortcut. If it cannot be used, the panel
+    /// says why and keeps waiting for another.
+    fn change_shortcut(&mut self, ctx: &egui::Context, action: ShortcutAction, shortcut: Shortcut) {
+        if let Err(problem) = self.shortcuts.change(action, shortcut) {
+            self.panel.refuse_shortcut(problem);
+            return;
+        }
+        self.panel.stop_recording();
+        // It may have been about the previous shortcut.
+        self.panel.set_status(None);
+        let mut settings = self.panel.settings();
+        settings.set_shortcut(action, shortcut);
+        self.set_settings(ctx, settings);
+        self.show_shortcuts();
+        self.show_stack();
+    }
+
+    /// The action whose new shortcut the panel is waiting for.
+    fn recording(&self) -> Option<ShortcutAction> {
+        self.panel.recording().filter(|_| self.visible)
+    }
+
+    /// Windows keeps ClipCraft's own shortcuts from the window, so pressing one
+    /// as the new shortcut arrives here.
+    fn press_shortcut(&mut self, ctx: &egui::Context, id: u32) {
+        let Some(action) = self.shortcuts.action_of(id) else { return };
+        match (self.recording(), action) {
+            (Some(recording), _) if recording == action => self.panel.stop_recording(),
+            (Some(_), _) => {
+                let shown = self.shortcuts.working(action).unwrap_or_default();
+                self.panel.refuse_shortcut(shortcuts::already_used(shown, action));
+            }
+            (None, ShortcutAction::OpenWindow) => self.handle_event(ctx, AppEvent::ToggleWindow(Tab::All)),
+            (None, ShortcutAction::OpenPinned) => self.handle_event(ctx, AppEvent::ToggleWindow(Tab::Pinned)),
+            (None, ShortcutAction::PasteNext) => self.handle_event(ctx, AppEvent::PasteNext),
+        }
     }
 
     /// Applies and saves changed settings.
@@ -549,7 +518,7 @@ impl ClipCraft {
         self.panel.set_settings(settings);
         self.clipboard.set_include_browser_private(settings.include_browser_private);
         if settings.win_v != old.win_v {
-            self.show_shortcut();
+            self.show_shortcuts();
         }
         if settings.content_scale != old.content_scale {
             ctx.set_zoom_factor(zoom_of(&settings));
@@ -606,6 +575,11 @@ impl ClipCraft {
             AppEvent::ToggleWindow(tab) if self.visible && self.panel.tab() == tab => self.hide(ctx),
             AppEvent::ToggleWindow(tab) => self.show(ctx, tab),
             AppEvent::ShowWindow => self.show(ctx, Tab::All),
+            AppEvent::Shortcut(id) => self.press_shortcut(ctx, id),
+            AppEvent::WinV => match self.recording() {
+                Some(_) => self.panel.refuse_shortcut(WIN_V_REFUSED.into()),
+                None => self.handle_event(ctx, AppEvent::ToggleWindow(Tab::All)),
+            },
             AppEvent::PasteNext => {
                 self.next_presses += 1;
                 self.paste_next(ctx);
@@ -643,6 +617,19 @@ impl ClipCraft {
             }
             PanelAction::SetStartup(on) => {
                 self.set_startup(on);
+                Ok(())
+            }
+            PanelAction::RecordShortcut(action) => {
+                self.panel.record_shortcut(action);
+                Ok(())
+            }
+            PanelAction::SetShortcut(action, mut shortcut) => {
+                shortcut.win = (self.win_held)();
+                self.change_shortcut(ctx, action, shortcut);
+                Ok(())
+            }
+            PanelAction::ResetShortcut(action) => {
+                self.change_shortcut(ctx, action, action.default_shortcut());
                 Ok(())
             }
             PanelAction::ToggleQueued(id) => {
@@ -823,7 +810,7 @@ impl eframe::App for ClipCraft {
 mod tests {
     use std::sync::mpsc::channel;
 
-    use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Tab};
+    use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Shortcut, ShortcutAction, Tab};
     use clipcraft_platform::{Startup, SystemClipboard};
     use clipcraft_storage::Store;
     use clipcraft_ui::{PanelAction, ThemeId};
@@ -831,7 +818,9 @@ mod tests {
     use eframe::App;
     use eframe::egui::{Context, RawInput, ViewportCommand, ViewportId, pos2, vec2};
 
-    use super::{AppEvent, ClipCraft, Parked, Parts, instance, position_near, pretty_shortcut};
+    use super::{AppEvent, ClipCraft, Parked, Parts, instance, position_near};
+    use crate::shortcuts::Shortcuts;
+    use crate::shortcuts::tests::FakeWindows;
 
     /// The window commands of one frame that first receives `events`. No
     /// window exists; the commands are what eframe would carry out.
@@ -859,9 +848,9 @@ mod tests {
             sender: sender.clone(),
             press_paste: || {},
             tray: None,
-            hotkeys: None,
-            hotkey_status: None,
-            shortcut: None,
+            shortcuts: Shortcuts::new(None, &settings, |_| None),
+            shortcut_problems: None,
+            win_held: || false,
             win_v: WinV::new(|| {}),
             startup: Startup::at(&startup_key(&dir), &dir.join("clipcraft.exe")),
             instance: instance::claim(&dir).unwrap().unwrap().serve(sender),
@@ -991,22 +980,24 @@ mod tests {
     fn the_shortcut_is_held_only_while_a_stack_is_active() {
         let ctx = Context::default();
         let (mut app, dir) = hidden_app(&ctx, "stack-shortcut");
-        app.hotkeys = Some(super::GlobalHotKeyManager::new().unwrap());
+        let system = || Some(Box::new(super::GlobalHotKeyManager::new().unwrap()) as Box<dyn super::Registrar>);
+        app.shortcuts = Shortcuts::new(system(), &Settings::default(), |_| None);
         // Stands for another app that wants the same shortcuts.
-        let other = super::GlobalHotKeyManager::new().unwrap();
-        let free = || {
-            let (hotkey, text) = super::register_next_hotkey(Some(&other)).unwrap();
-            other.unregister(hotkey).unwrap();
+        let mut other = Shortcuts::new(system(), &Settings::default(), |_| None);
+        let mut free = || {
+            other.hold_next(true);
+            let text = other.working(ShortcutAction::PasteNext).unwrap().to_owned();
+            other.hold_next(false);
             text
         };
         let id = app.store.record(&Captured::Text("one".into()), 1).unwrap();
         app.reload();
         assert_eq!(free(), "Ctrl+Alt+N");
         app.handle_action(&ctx, PanelAction::ToggleQueued(id));
-        assert_eq!(app.next_hotkey.as_ref().unwrap().1, "Ctrl+Alt+N");
+        assert_eq!(app.shortcuts.working(ShortcutAction::PasteNext), Some("Ctrl+Alt+N"));
         assert_eq!(free(), "Ctrl+Alt+Shift+N", "the first is taken");
         app.handle_action(&ctx, PanelAction::CancelStack);
-        assert!(app.next_hotkey.is_none());
+        assert_eq!(app.shortcuts.working(ShortcutAction::PasteNext), None);
         assert_eq!(free(), "Ctrl+Alt+N", "given back");
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
@@ -1047,10 +1038,43 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_read_like_windows() {
-        assert_eq!(pretty_shortcut("ctrl+alt+KeyV"), "Ctrl+Alt+V");
-        assert_eq!(pretty_shortcut("shift+super+Digit1"), "Shift+Win+1");
-        assert_eq!(pretty_shortcut("ctrl+alt+shift+KeyV"), "Ctrl+Alt+Shift+V");
+    fn a_new_shortcut_works_at_once_and_is_saved() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "shortcuts");
+        let windows = FakeWindows::default();
+        windows.give_away("ctrl+shift+KeyK");
+        app.shortcuts = Shortcuts::new(Some(Box::new(windows.clone())), &Settings::default(), |_| None);
+        assert_eq!(app.shortcuts.start(), None);
+        let press = |text: &str| AppEvent::Shortcut(text.parse::<global_hotkey::hotkey::HotKey>().unwrap().id());
+        let record = |app: &mut ClipCraft, key: &str| {
+            let shortcut = Shortcut::key(key).unwrap().with(true, false, true);
+            app.handle_action(&ctx, PanelAction::SetShortcut(ShortcutAction::OpenWindow, shortcut));
+        };
+        frame(&mut app, &ctx, vec![press("ctrl+alt+KeyV")]);
+        assert!(app.visible);
+        app.handle_action(&ctx, PanelAction::RecordShortcut(ShortcutAction::OpenWindow));
+
+        record(&mut app, "K");
+        assert!(app.recording().is_some(), "taken: still waiting for another");
+        frame(&mut app, &ctx, vec![press("ctrl+alt+shift+KeyV"), AppEvent::WinV]);
+        assert!(app.visible && app.recording().is_some(), "ClipCraft's own shortcuts do not act meanwhile");
+        assert!(windows.holds(&["ctrl+alt+KeyV", "ctrl+alt+shift+KeyV"]));
+        assert_eq!(super::load_settings(&dir).open_shortcut, ShortcutAction::OpenWindow.default_shortcut());
+
+        app.win_held = || true;
+        record(&mut app, "J");
+        assert!(app.recording().is_none());
+        assert_eq!(super::load_settings(&dir).open_shortcut.to_string(), "Win+Ctrl+Shift+J");
+        frame(&mut app, &ctx, vec![press("ctrl+alt+KeyV")]);
+        assert!(app.visible, "the old shortcut does nothing");
+        frame(&mut app, &ctx, vec![press("super+ctrl+shift+KeyJ")]);
+        assert!(!app.visible, "the new one hides the window");
+
+        app.handle_action(&ctx, PanelAction::ResetShortcut(ShortcutAction::OpenWindow));
+        assert!(windows.holds(&["ctrl+alt+KeyV", "ctrl+alt+shift+KeyV"]));
+        assert_eq!(super::load_settings(&dir), app.panel.settings());
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
