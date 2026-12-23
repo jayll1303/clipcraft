@@ -11,6 +11,11 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// How often the hook is installed again, in milliseconds. Windows removes a
+/// hook that answered too late a few times, as on an overloaded computer, and
+/// tells nobody.
+const RENEW_EVERY: u32 = 10_000;
+
 /// Runs on the hook's thread for each Win+V; must return quickly.
 pub type OnPress = Arc<dyn Fn() + Send + Sync>;
 
@@ -175,7 +180,7 @@ impl WinV {
         let mut hook = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
         match (enabled, hook.take()) {
             (true, Some(running)) => *hook = Some(running),
-            (true, None) => *hook = Some(imp::Hook::start(Arc::clone(&self.on_press))?),
+            (true, None) => *hook = Some(imp::Hook::start(Arc::clone(&self.on_press), RENEW_EVERY)?),
             (false, Some(running)) => running.stop(),
             (false, None) => {}
         }
@@ -232,24 +237,19 @@ mod imp {
     /// Marks the keys the hook sends itself, so it lets them through.
     const OWN_KEY: usize = 0x436C_6970;
 
-    /// How often the hook is installed again, in milliseconds. Windows removes
-    /// a hook that answered too late a few times, as on an overloaded computer,
-    /// and tells nobody.
-    const RENEW_EVERY: u32 = 10_000;
-
     pub struct Hook {
         thread_id: u32,
         thread: JoinHandle<()>,
     }
 
     impl Hook {
-        pub fn start(on_press: OnPress) -> Result<Hook, String> {
+        pub fn start(on_press: OnPress, renew_every: u32) -> Result<Hook, String> {
             *KEYS.lock().unwrap_or_else(PoisonError::into_inner) = Keys::new();
             *ON_PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(on_press);
             let (started, result) = mpsc::channel();
             let thread = std::thread::Builder::new()
                 .name("clipcraft-win-v".into())
-                .spawn(move || run(&started))
+                .spawn(move || run(&started, renew_every))
                 .map_err(|e| e.to_string())?;
             match result.recv() {
                 Ok(Ok(thread_id)) => Ok(Hook { thread_id, thread }),
@@ -269,7 +269,7 @@ mod imp {
 
     /// Installs the hook and pumps messages until `WM_QUIT`, as a
     /// low-level hook needs its thread to keep reading messages.
-    fn run(started: &mpsc::Sender<Result<u32, String>>) {
+    fn run(started: &mpsc::Sender<Result<u32, String>>, renew_every: u32) {
         stop_raw_keyboard_input();
         // SAFETY: plain Win32 calls; the hook is removed on this same thread
         // before it ends, and the timer ends with the thread.
@@ -280,7 +280,7 @@ mod imp {
                 return;
             }
             let _ = started.send(Ok(GetCurrentThreadId()));
-            SetTimer(std::ptr::null_mut(), 0, RENEW_EVERY, None);
+            SetTimer(std::ptr::null_mut(), 0, renew_every, None);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 if msg.message == WM_TIMER {
@@ -402,7 +402,7 @@ mod imp {
     pub struct Hook;
 
     impl Hook {
-        pub fn start(_on_press: OnPress) -> Result<Hook, String> {
+        pub fn start(_on_press: OnPress, _renew_every: u32) -> Result<Hook, String> {
             Err("Win+V can only be taken over on Windows".into())
         }
 
@@ -625,7 +625,7 @@ mod live_tests {
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     };
 
-    use super::{WinV, vk};
+    use super::{imp::Hook, vk};
 
     /// Sends one key as another program would.
     fn send(code: u32, down: bool) {
@@ -653,11 +653,12 @@ mod live_tests {
     fn win_v_comes_back_after_windows_removes_a_slow_hook() {
         let (presses, delay) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(0)));
         let (count, wait) = (Arc::clone(&presses), Arc::clone(&delay));
-        let win_v = WinV::new(move || {
+        let on_press = move || {
             count.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(wait.load(Ordering::SeqCst)));
-        });
-        win_v.set_enabled(true).unwrap();
+        };
+        // Late enough that Windows gives up on the hook first.
+        let hook = Hook::start(Arc::new(on_press), 45_000).unwrap();
         let opens = || {
             let before = presses.load(Ordering::SeqCst);
             press_win_v();
@@ -666,22 +667,21 @@ mod live_tests {
         };
         assert!(opens(), "Win+V is taken");
 
-        // Answer too late until Windows has had enough.
-        delay.store(1500, Ordering::SeqCst);
-        let removed = (0..30).any(|_| {
-            let opened = opens();
-            std::thread::sleep(Duration::from_millis(1500));
-            !opened
-        });
-        delay.store(0, Ordering::SeqCst);
-        println!("removed by Windows: {removed}, after {} presses", presses.load(Ordering::SeqCst));
-
+        // Windows waits for an answer for one second at most.
+        delay.store(1100, Ordering::SeqCst);
         let start = Instant::now();
+        while opens() {
+            assert!(start.elapsed() < Duration::from_secs(40), "Windows kept the slow hook");
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+        println!("removed by Windows after {} presses and {:?}", presses.load(Ordering::SeqCst), start.elapsed());
+
+        delay.store(0, Ordering::SeqCst);
         while !opens() {
-            assert!(start.elapsed() < Duration::from_secs(15), "Win+V never came back");
+            assert!(start.elapsed() < Duration::from_secs(60), "Win+V never came back");
         }
         println!("back after {:?}", start.elapsed());
-        win_v.set_enabled(false).unwrap();
+        hook.stop();
         assert!(!opens(), "Windows has Win+V again");
     }
 }
