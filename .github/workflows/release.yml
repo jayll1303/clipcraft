@@ -19,10 +19,26 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Check that the tag matches the version in Cargo.toml
+        shell: pwsh
+        run: |
+          $packages = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages
+          $version = ($packages | Where-Object name -eq clipcraft).version
+          if ("v$version" -cne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml"
+          }
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
         run: cargo build --release --locked -p clipcraft
+
+      - name: Check that the exe does not need the Visual C++ runtime
+        shell: pwsh
+        run: |
+          if (Select-String -Path target/release/clipcraft.exe -Pattern 'VCRUNTIME|MSVCP' -Quiet) {
+            throw "clipcraft.exe needs the Visual C++ runtime; see .cargo/config.toml"
+          }
 
       - name: Package
         shell: pwsh
