@@ -887,10 +887,14 @@ mod tests {
         let ctx = Context::default();
         let (mut app, dir) = hidden_app(&ctx, "startup");
         assert_eq!(app.startup.state(), StartupState::Off, "off by default");
+        let exe = dir.join("clipcraft.exe");
+        std::fs::write(&exe, "").unwrap();
         app.handle_action(&ctx, PanelAction::SetStartup(true));
         let on = (app.startup.state(), app.panel.startup().clone());
         // As Task Manager or another copy would, behind ClipCraft's back.
-        Startup::at(&startup_key(&dir), std::path::Path::new(r"C:\Old\clipcraft.exe")).set(true).unwrap();
+        let other = dir.join("other.exe");
+        std::fs::write(&other, "").unwrap();
+        Startup::at(&startup_key(&dir), &other).set(true).unwrap();
         frame(&mut app, &ctx, vec![AppEvent::ShowWindow]);
         let changed = app.panel.startup().clone();
         app.handle_action(&ctx, PanelAction::SetStartup(false));
@@ -898,7 +902,7 @@ mod tests {
         winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all(startup_key(&dir)).unwrap();
 
         assert_eq!(on, (StartupState::On, StartupState::On));
-        assert_eq!(changed, StartupState::OtherPath(r"C:\Old\clipcraft.exe".into()));
+        assert_eq!(changed, StartupState::OtherPath(other.to_str().unwrap().into()));
         assert_eq!(off, (StartupState::Off, StartupState::Off));
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

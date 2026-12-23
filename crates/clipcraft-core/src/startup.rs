@@ -15,4 +15,7 @@ pub enum StartupState {
     /// The list names a program at another path: ClipCraft was moved, or
     /// another copy of it was turned on.
     OtherPath(String),
+    /// The list names this copy, whose program was moved or deleted since it
+    /// started, so Windows will find nothing to start.
+    Missing(String),
 }

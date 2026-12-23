@@ -51,10 +51,12 @@ impl Startup {
             Ok(Some(entry)) if entry.turned_off => StartupState::TurnedOffInWindows,
             Ok(Some(entry)) => {
                 let program = program_of(&entry.command);
-                if same_file(Path::new(program), exe) {
-                    StartupState::On
-                } else {
+                if !same_file(Path::new(program), exe) {
                     StartupState::OtherPath(program.to_owned())
+                } else if is_gone(exe) {
+                    StartupState::Missing(program.to_owned())
+                } else {
+                    StartupState::On
                 }
             }
         }
@@ -66,6 +68,9 @@ impl Startup {
             return self.delete().map_err(|e| e.to_string());
         }
         let exe = self.exe.as_ref().ok_or("the path of clipcraft.exe is unknown")?;
+        if is_gone(exe) {
+            return Err("clipcraft.exe was moved or deleted; open ClipCraft from its new place first".into());
+        }
         let command = command_for(exe)?;
         self.write(&command).map_err(|e| e.to_string())
     }
@@ -99,6 +104,12 @@ fn program_of(command: &str) -> &str {
 fn same_file(a: &Path, b: &Path) -> bool {
     let lower = |path: &Path| path.to_string_lossy().to_lowercase();
     lower(a) == lower(b) || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether the program was moved or deleted. A path that cannot be checked
+/// counts as there.
+fn is_gone(exe: &Path) -> bool {
+    matches!(exe.try_exists(), Ok(false))
 }
 
 #[cfg(windows)]
@@ -200,7 +211,7 @@ mod tests {
 /// real list of startup apps.
 #[cfg(all(test, windows))]
 mod registry_tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use clipcraft_core::StartupState;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_BINARY, REG_OPTION_VOLATILE};
@@ -208,13 +219,12 @@ mod registry_tests {
 
     use super::{Startup, VALUE_NAME};
 
-    const EXE: &str = r"C:\Apps\ClipCraft\clipcraft.exe";
-
     /// A key that is deleted after the test, and by Windows at sign-out if the
-    /// test is killed.
+    /// test is killed. Its programs are empty files in a folder of its own.
     struct TestKey {
         path: String,
         key: RegKey,
+        folder: PathBuf,
     }
 
     impl TestKey {
@@ -222,11 +232,21 @@ mod registry_tests {
             let path = format!(r"Software\clipcraft-test-{name}-{}", std::process::id());
             let user = RegKey::predef(HKEY_CURRENT_USER);
             let (key, _) = user.create_subkey_with_options_flags(&path, REG_OPTION_VOLATILE, KEY_ALL_ACCESS).unwrap();
-            TestKey { path, key }
+            let folder = std::env::temp_dir().join(format!("clipcraft-startup-{name}-{}", std::process::id()));
+            TestKey { path, key, folder }
         }
 
         fn subkey(&self, name: &str) -> RegKey {
             self.key.create_subkey_with_options_flags(name, REG_OPTION_VOLATILE, KEY_ALL_ACCESS).unwrap().0
+        }
+
+        /// The path of a program that exists.
+        fn exe(&self, folder: &str) -> String {
+            let folder = self.folder.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let exe = folder.join("clipcraft.exe");
+            std::fs::write(&exe, "").unwrap();
+            exe.to_str().unwrap().to_owned()
         }
 
         fn startup(&self, exe: &str) -> Startup {
@@ -237,6 +257,7 @@ mod registry_tests {
     impl Drop for TestKey {
         fn drop(&mut self) {
             let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.path);
+            let _ = std::fs::remove_dir_all(&self.folder);
         }
     }
 
@@ -249,12 +270,13 @@ mod registry_tests {
         let test = TestKey::new("on-off");
         let run = test.subkey("Run");
         run.set_value("ClipCraft", &"another app").unwrap();
-        let startup = test.startup(EXE);
+        let exe = test.exe("app");
+        let startup = test.startup(&exe);
         assert_eq!(startup.state(), StartupState::Off, "the other ClipCraft is not this one");
 
         startup.set(true).unwrap();
         assert_eq!(startup.state(), StartupState::On);
-        assert_eq!(run.get_value::<String, _>(VALUE_NAME).unwrap(), format!("\"{EXE}\" --hidden"));
+        assert_eq!(run.get_value::<String, _>(VALUE_NAME).unwrap(), format!("\"{exe}\" --hidden"));
 
         startup.set(false).unwrap();
         assert_eq!(startup.state(), StartupState::Off);
@@ -266,7 +288,7 @@ mod registry_tests {
     #[test]
     fn a_missing_list_is_off_and_can_be_turned_off() {
         let test = TestKey::new("missing");
-        let startup = test.startup(EXE);
+        let startup = test.startup(&test.exe("app"));
         assert_eq!(startup.state(), StartupState::Off);
         startup.set(false).unwrap();
     }
@@ -283,7 +305,7 @@ mod registry_tests {
             bytes[0] = byte;
             approved.set_raw_value(VALUE_NAME, &RegValue { bytes, vtype: REG_BINARY }).unwrap();
         };
-        let startup = test.startup(EXE);
+        let startup = test.startup(&test.exe("app"));
         choose(3);
         assert_eq!(startup.state(), StartupState::Off, "not on the list at all");
         startup.set(true).unwrap();
@@ -301,14 +323,31 @@ mod registry_tests {
     fn a_moved_program_shows_the_old_path_until_it_is_turned_on_again() {
         let test = TestKey::new("moved");
         test.subkey("Run");
-        test.startup(EXE).set(true).unwrap();
-        assert_eq!(test.startup(&EXE.to_uppercase()).state(), StartupState::On, "case does not matter");
+        let (old, new) = (test.exe("old"), test.exe("new"));
+        test.startup(&old).set(true).unwrap();
+        assert_eq!(test.startup(&old.to_uppercase()).state(), StartupState::On, "case does not matter");
 
-        let moved = test.startup(r"D:\New\clipcraft.exe");
-        assert_eq!(moved.state(), StartupState::OtherPath(EXE.into()));
+        let moved = test.startup(&new);
+        assert_eq!(moved.state(), StartupState::OtherPath(old.clone()));
         moved.set(true).unwrap();
         assert_eq!(moved.state(), StartupState::On);
-        assert_eq!(test.startup(EXE).state(), StartupState::OtherPath(r"D:\New\clipcraft.exe".into()));
+        assert_eq!(test.startup(&old).state(), StartupState::OtherPath(new));
+    }
+
+    #[test]
+    fn a_program_moved_while_it_runs_is_not_on_and_cannot_be_turned_on() {
+        let test = TestKey::new("gone");
+        let run = test.subkey("Run");
+        let exe = test.exe("app");
+        let startup = test.startup(&exe);
+        startup.set(true).unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(startup.state(), StartupState::Missing(exe.clone()));
+        assert!(startup.set(true).unwrap_err().contains("moved or deleted"));
+        startup.set(false).unwrap();
+        assert_eq!(startup.state(), StartupState::Off);
+        startup.set(true).unwrap_err();
+        assert!(names(&run).is_empty(), "a path without a program is not registered");
     }
 
     #[test]
