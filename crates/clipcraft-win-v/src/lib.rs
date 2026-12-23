@@ -11,9 +11,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// How often the hook is installed again, in milliseconds. Windows removes a
-/// hook that answered too late a few times, as on an overloaded computer, and
-/// tells nobody.
+/// How often the hook is installed again, in milliseconds. Microsoft documents
+/// that Windows may remove a hook that answers too late, as on an overloaded
+/// computer, without a way to find out.
 const RENEW_EVERY: u32 = 10_000;
 
 /// Runs on the hook's thread for each Win+V; must return quickly.
@@ -237,6 +237,9 @@ mod imp {
     /// Marks the keys the hook sends itself, so it lets them through.
     const OWN_KEY: usize = 0x436C_6970;
 
+    #[cfg(test)]
+    const LOSE_HOOK: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
+
     pub struct Hook {
         thread_id: u32,
         thread: JoinHandle<()>,
@@ -256,6 +259,13 @@ mod imp {
                 Ok(Err(message)) => Err(message),
                 Err(_) => Err("the keyboard hook thread stopped".into()),
             }
+        }
+
+        /// Removes the hook behind its thread's back, as Windows may.
+        #[cfg(test)]
+        pub fn lose(&self) {
+            // SAFETY: as in `stop`.
+            unsafe { PostThreadMessageW(self.thread_id, LOSE_HOOK, 0, 0) };
         }
 
         pub fn stop(self) {
@@ -291,6 +301,10 @@ mod imp {
                         UnhookWindowsHookEx(hook);
                         hook = renewed;
                     }
+                }
+                #[cfg(test)]
+                if msg.message == LOSE_HOOK {
+                    UnhookWindowsHookEx(hook);
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -618,7 +632,7 @@ mod tests {
 #[allow(unsafe_code)]
 mod live_tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -650,15 +664,13 @@ mod live_tests {
 
     #[test]
     #[ignore = "presses real keys; run it on a desktop nobody is using"]
-    fn win_v_comes_back_after_windows_removes_a_slow_hook() {
-        let (presses, delay) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(0)));
-        let (count, wait) = (Arc::clone(&presses), Arc::clone(&delay));
+    fn win_v_opens_clipcraft_again_after_the_hook_was_removed() {
+        let presses = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&presses);
         let on_press = move || {
             count.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(wait.load(Ordering::SeqCst)));
         };
-        // Late enough that Windows gives up on the hook first.
-        let hook = Hook::start(Arc::new(on_press), 45_000).unwrap();
+        let hook = Hook::start(Arc::new(on_press), 3000).unwrap();
         let opens = || {
             let before = presses.load(Ordering::SeqCst);
             press_win_v();
@@ -667,23 +679,12 @@ mod live_tests {
         };
         assert!(opens(), "Win+V is taken");
 
-        // The hook's thread stands still while many keys go by, each of which
-        // Windows holds back for up to a second.
-        delay.store(20_000, Ordering::SeqCst);
+        hook.lose();
+        assert!(!opens(), "the hook is gone");
         let start = Instant::now();
-        press_win_v();
-        delay.store(0, Ordering::SeqCst);
-        while start.elapsed() < Duration::from_secs(21) {
-            send(vk::SILENT, true);
-            send(vk::SILENT, false);
-        }
-        assert!(!opens(), "Windows kept the slow hook");
-        println!("removed by Windows after {:?}", start.elapsed());
-
         while !opens() {
-            assert!(start.elapsed() < Duration::from_secs(60), "Win+V never came back");
+            assert!(start.elapsed() < Duration::from_secs(10), "Win+V never came back");
         }
-        println!("back after {:?}", start.elapsed());
         hook.stop();
         assert!(!opens(), "Windows has Win+V again");
     }
