@@ -1,0 +1,4 @@
+# Links Microsoft's C runtime into the programs, C code such as SQLite
+# included, so clipcraft.exe starts on a Windows without VCRUNTIME140.dll.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-Ctarget-feature=+crt-static"]
