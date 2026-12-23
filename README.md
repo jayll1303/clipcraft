@@ -60,15 +60,15 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 
 | Key | Action |
 |---|---|
-| `Ctrl+Alt+V` | Show or hide the window (set `CLIPCRAFT_HOTKEY`, e.g. `ctrl+shift+KeyV`) |
-| `Ctrl+Alt+Shift+V` | Show the window on the Pinned tab (set `CLIPCRAFT_PINNED_HOTKEY`) |
+| `Ctrl+Alt+V` | Show or hide the window; [can be changed](#changing-shortcuts) |
+| `Ctrl+Alt+Shift+V` | Show the window on the Pinned tab; [can be changed](#changing-shortcuts) |
 | `Win+V` | Show or hide the window, once Settings › Open ClipCraft with Win+V is on |
 | Type, `Ctrl+F` | Search text and labels |
 | `↑` `↓` (`←` `→` in card themes), `Enter` | Select, paste |
 | `Shift+Enter` | Paste formatted text as plain text |
 | `Alt+1`–`9` | Paste that entry |
 | `Ctrl+Enter` | Add to the paste stack, or take out |
-| `Ctrl+Alt+N` | In any app, while a stack is active: paste its next entry |
+| `Ctrl+Alt+N` | In any app, while a stack is active: paste its next entry; [can be changed](#changing-shortcuts) |
 | `Ctrl+Shift+Enter` | Cancel the paste stack |
 | `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` | Content size |
 | `Ctrl+P` / `F2` / `Ctrl+Del` | Pin / label / delete |
@@ -77,6 +77,27 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 
 The window opens next to the pointer, moves by any empty part and resizes from
 the bottom-right corner.
+
+### Changing shortcuts
+
+The window's ⋯ menu › Settings lists the three shortcuts that work in any app.
+Click one and press the new keys: it works at once and is kept in the `settings`
+file. `Esc` cancels, and **Reset to …** goes back to the default.
+
+- **Keys.** A letter, a digit, F1–F24, an arrow, Space, Insert, Delete, Home,
+  End, PageUp or PageDown, with Ctrl, Alt, Shift or Win. Digits are those above
+  the letters: ClipCraft refuses those of the number pad.
+- **Refused.** ClipCraft says why and keeps the previous shortcut if the new one
+  is used by Windows, another app or ClipCraft itself, or would take a key that
+  apps need, such as `Ctrl+C`, `Shift+Insert`, a plain letter, `Alt+Left` or
+  `Ctrl+Shift` with an arrow.
+- **Allowed, at a price.** The new shortcut stops doing what it did in other
+  apps. `Alt+Space` no longer opens a window's menu. On keyboard layouts with
+  AltGr, that key is `Ctrl+Alt`: `Ctrl+Alt+E` then no longer types `€`.
+- **Variables win.** While `CLIPCRAFT_HOTKEY` or `CLIPCRAFT_PINNED_HOTKEY` is set,
+  it is used instead of the setting. Settings shows its shortcut greyed out with
+  the variable's name. Remove the variable and restart ClipCraft to use the
+  setting again.
 
 ## Colour formats
 
@@ -118,8 +139,9 @@ choose.
 - **Quitting** drops the stack. It is not saved.
 - **Shortcuts.** `Ctrl+V` is never taken over. `Ctrl+Alt+N` is taken only while a
   stack is active, and Windows gives it back if the app crashes. If another app
-  has it, `Ctrl+Alt+Shift+N` is used, and the bar shows which one works. If both
-  are taken, the button says **Paste next**. Pasting waits until the shortcut's
+  has it, `Ctrl+Alt+Shift+N` is used, and the bar shows which one works. A
+  shortcut you chose in Settings has no such second choice. If none is free, the
+  button says **Paste next**. Pasting waits until the shortcut's
   keys are released, and extra presses are pasted one after the other.
 
 Without a stack every key and click does what it did before, `Ctrl+click`
@@ -142,8 +164,8 @@ with the version, which is also in the file properties of `clipcraft.exe`.
 | Variable | Default | Purpose |
 |---|---|---|
 | `CLIPCRAFT_DATA_DIR` | `%APPDATA%\ClipCraft\ClipCraft` | Where the SQLite database and the `theme` and `settings` files live |
-| `CLIPCRAFT_HOTKEY` | `Ctrl+Alt+V` | Global shortcut, in the `global-hotkey` syntax (`ctrl+shift+KeyV`) |
-| `CLIPCRAFT_PINNED_HOTKEY` | `Ctrl+Alt+Shift+V` | Shortcut that opens the Pinned tab; empty turns it off |
+| `CLIPCRAFT_HOTKEY` | not set | Shortcut that opens the window, in the `global-hotkey` syntax (`ctrl+shift+KeyV`); wins over the setting |
+| `CLIPCRAFT_PINNED_HOTKEY` | not set | Shortcut that opens the Pinned tab; wins over the setting, and empty turns it off |
 
 The window's ⋯ menu › Settings changes the rest, saved at once in the
 `settings` file (Start with Windows is kept by Windows instead):
@@ -154,6 +176,9 @@ The window's ⋯ menu › Settings changes the rest, saved at once in the
 | Start with Windows | off | Starts ClipCraft hidden in the tray when you sign in; see below |
 | Quick-paste with Alt+1 to Alt+9 | on | Off hides the hints and the shortcuts |
 | Keep Chrome and Edge copies marked not for history | off | Keeps Incognito and InPrivate copies; password-manager exclusions still apply |
+| Open the window | `Ctrl+Alt+V` | Its shortcut; see [Changing shortcuts](#changing-shortcuts) |
+| Open the Pinned tab | `Ctrl+Alt+Shift+V` | Its shortcut |
+| Paste the next stack entry | `Ctrl+Alt+N` | Its shortcut, taken only while a stack is active |
 | Text lines, at least / at most | 1 / 1 | Lines each text entry reserves and wraps to in list themes |
 | Visible items, at least / at most | 1 / 0 | Above 0, list themes fit the window's height to that many entries, then scroll |
 | Content size | 100 % | Scales everything in the window |

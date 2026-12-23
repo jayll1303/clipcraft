@@ -35,5 +35,5 @@ jobs:
         run: cargo test --workspace
 
       # Ignored elsewhere, as they would disturb whoever is using the desktop.
-      - name: Test with the system clipboard and shortcuts
-        run: cargo test -p clipcraft -- --ignored
+      - name: Test with the system clipboard, shortcuts and keyboard
+        run: cargo test -p clipcraft -p clipcraft-win-v -- --ignored --nocapture

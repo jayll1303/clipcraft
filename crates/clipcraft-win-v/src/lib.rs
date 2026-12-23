@@ -157,6 +157,19 @@ pub fn modifiers_held() -> bool {
     imp::modifiers_held()
 }
 
+/// Whether a Windows key is held down in any app. Always false on other
+/// systems.
+pub fn win_held() -> bool {
+    imp::win_held()
+}
+
+/// Whether a digit of the number pad is held down in any app. Windows treats
+/// it as another key than the same digit above the letters. Always false on
+/// other systems.
+pub fn numpad_digit_held() -> bool {
+    imp::numpad_digit_held()
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
@@ -170,8 +183,8 @@ mod imp {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_LWIN,
-        VK_MENU, VK_RWIN, VK_SHIFT,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CLEAR, VK_CONTROL,
+        VK_LWIN, VK_MENU, VK_NUMPAD0, VK_NUMPAD9, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -263,11 +276,20 @@ mod imp {
     }
 
     pub fn modifiers_held() -> bool {
-        [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(held)
+        win_held() || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(held)
+    }
+
+    pub fn win_held() -> bool {
+        held(VK_LWIN) || held(VK_RWIN)
+    }
+
+    pub fn numpad_digit_held() -> bool {
+        // The 5 is VK_CLEAR while Num Lock is off.
+        (VK_NUMPAD0..=VK_NUMPAD9).any(held) || held(VK_CLEAR)
     }
 
     /// Sends key events marked as the hook's own.
-    fn send(keys: &[(u32, bool)]) {
+    pub(super) fn send(keys: &[(u32, bool)]) {
         let inputs: Vec<INPUT> = keys
             .iter()
             .map(|&(code, down)| INPUT {
@@ -344,6 +366,33 @@ mod imp {
 
     pub fn modifiers_held() -> bool {
         false
+    }
+
+    pub fn win_held() -> bool {
+        false
+    }
+
+    pub fn numpad_digit_held() -> bool {
+        false
+    }
+}
+
+#[cfg(all(test, windows))]
+mod number_pad_tests {
+    /// Presses real keys, so it runs only where nobody uses the keyboard.
+    #[test]
+    #[ignore = "presses keys of the number pad and above the letters"]
+    fn digits_of_the_number_pad_are_told_from_those_above_the_letters() {
+        let held_with = |code: u32| {
+            super::imp::send(&[(code, true)]);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let held = super::numpad_digit_held();
+            super::imp::send(&[(code, false)]);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            (held, super::numpad_digit_held())
+        };
+        assert_eq!(held_with(0x61), (true, false), "1 of the number pad");
+        assert_eq!(held_with(0x31), (false, false), "1 above the letters");
     }
 }
 

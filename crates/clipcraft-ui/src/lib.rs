@@ -12,9 +12,9 @@ mod widgets;
 
 use std::collections::HashSet;
 
-use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, StartupState, Tab, filter_entries};
+use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, Shortcut, ShortcutAction, StartupState, Tab, filter_entries};
 use egui::{
-    Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
+    Align, Button, Color32, CornerRadius, CursorIcon, Event, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
     ViewportCommand, text::LayoutJob,
 };
@@ -54,6 +54,12 @@ pub enum PanelAction {
     SetSettings(Settings),
     /// Start ClipCraft when the user signs in, or no longer.
     SetStartup(bool),
+    /// Wait for the keys of a new shortcut; see [`HistoryPanel::record_shortcut`].
+    RecordShortcut(ShortcutAction),
+    /// The keys pressed as the new shortcut. The window cannot tell whether a
+    /// Windows key was among them.
+    SetShortcut(ShortcutAction, Shortcut),
+    ResetShortcut(ShortcutAction),
     Hide,
     Quit,
 }
@@ -64,6 +70,17 @@ pub enum ImageDetail {
     Thumbnail,
     /// The full image, for the preview pane.
     Full,
+}
+
+/// How Settings shows a shortcut that works in any app.
+#[derive(Debug, Clone, Default)]
+pub struct ShortcutInfo {
+    /// E.g. "Ctrl+Alt+V".
+    pub shown: String,
+    /// The environment variable that sets it, so Settings cannot change it.
+    pub variable: Option<&'static str>,
+    /// False if another app has it.
+    pub works: bool,
 }
 
 /// Loads the PNG of an image entry.
@@ -86,6 +103,10 @@ pub struct HistoryPanel {
     images: Images,
     settings: Settings,
     startup: StartupState,
+    /// In the order of [`ShortcutAction::ALL`].
+    shortcuts: [ShortcutInfo; 3],
+    /// The shortcut being changed, and why the last keys were refused.
+    recording: Option<(ShortcutAction, Option<String>)>,
     /// Labelled entries showing their original content until the panel is
     /// shown again.
     revealed: HashSet<i64>,
@@ -173,6 +194,7 @@ impl HistoryPanel {
         self.tab = tab;
         self.selected = 0;
         self.renaming = None;
+        self.recording = None;
         self.revealed.clear();
         self.focus_search = true;
         self.scroll_to_selected = true;
@@ -207,6 +229,33 @@ impl HistoryPanel {
         self.shortcut = shortcut;
     }
 
+    pub fn set_shortcuts(&mut self, shortcuts: [ShortcutInfo; 3]) {
+        self.shortcuts = shortcuts;
+    }
+
+    /// Reports the next keys as the new shortcut of `action` instead of acting
+    /// on them, until [`HistoryPanel::stop_recording`] or Esc.
+    pub fn record_shortcut(&mut self, action: ShortcutAction) {
+        self.renaming = None;
+        self.recording = Some((action, None));
+    }
+
+    pub fn recording(&self) -> Option<ShortcutAction> {
+        self.recording.as_ref().map(|(action, _)| *action)
+    }
+
+    /// Says why the pressed keys cannot be the new shortcut.
+    pub fn refuse_shortcut(&mut self, problem: String) {
+        if let Some((_, shown)) = &mut self.recording {
+            *shown = Some(problem);
+        }
+    }
+
+    pub fn stop_recording(&mut self) {
+        self.recording = None;
+        self.focus_search = true;
+    }
+
     /// Shows the paste stack and the shortcut that pastes its next entry.
     pub fn set_stack(&mut self, stack: PasteStack, shortcut: Option<String>) {
         self.stack = stack;
@@ -235,7 +284,9 @@ impl HistoryPanel {
         let visible = filter_entries(entries, self.tab, &self.query);
         self.selected = self.selected.min(visible.len().saturating_sub(1));
         let selected_id = visible.get(self.selected).map(|e| e.id);
-        if self.renaming.is_some() {
+        if let Some(action) = self.recording() {
+            self.record_keys(ui, action, &mut actions);
+        } else if self.renaming.is_some() {
             self.rename_keys(ui, &mut actions);
         } else {
             self.list_keys(ui, look.layout, &visible, selected_id, &mut actions);
@@ -252,6 +303,7 @@ impl HistoryPanel {
             self.header(ui, &look, paused, &mut actions);
             self.status_bar(ui, &look);
             self.rename_bar(ui, &look);
+            self.shortcut_bar(ui, &look, &mut actions);
             self.stack_bar(ui, &look, entries, &mut actions);
             let viewport = ui.available_rect_before_wrap().height();
             let fitted = if visible.is_empty() {
@@ -288,7 +340,7 @@ impl HistoryPanel {
     }
 
     fn menu_info(&self, paused: bool) -> MenuInfo<'_> {
-        MenuInfo { theme: self.theme, settings: self.settings, startup: &self.startup, paused }
+        MenuInfo { theme: self.theme, settings: self.settings, startup: &self.startup, shortcuts: &self.shortcuts, paused }
     }
 
     fn shared<'a, 's>(&'a mut self, look: Look, source: ImageSource<'s>, actions: &'a mut Vec<PanelAction>) -> Shared<'a, 's> {
@@ -462,6 +514,47 @@ impl HistoryPanel {
         }
         if enter || escape {
             self.focus_search = true;
+        }
+    }
+
+    /// Takes every key from the search box and the list, and reports the first
+    /// that can be a shortcut.
+    fn record_keys(&mut self, ui: &mut Ui, action: ShortcutAction, actions: &mut Vec<PanelAction>) {
+        let mut problem = None;
+        let mut cancelled = false;
+        ui.input_mut(|input| {
+            let held = input.modifiers;
+            input.events.retain(|event| {
+                match event {
+                    Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if modifiers.is_none() => cancelled = true,
+                    Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => {
+                        match pressed_shortcut(*key, *physical_key, *modifiers) {
+                            Some(shortcut) => actions.push(PanelAction::SetShortcut(action, shortcut)),
+                            None => {
+                                problem = Some("Use a letter, a digit, F1 to F24, an arrow, Space, Insert, Delete, Home, End, PageUp or PageDown.");
+                            }
+                        }
+                    }
+                    Event::Cut | Event::Copy | Event::Paste(_) | Event::PasteImage(_) => {
+                        match clipboard_shortcut(event, held) {
+                            Some(shortcut) => actions.push(PanelAction::SetShortcut(action, shortcut)),
+                            None => {
+                                problem =
+                                    Some("Cut, copy and paste belong to the app you are using. Choose another shortcut.");
+                            }
+                        }
+                    }
+                    Event::Key { .. } | Event::Text(_) | Event::Ime(_) => {}
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if let Some(problem) = problem {
+            self.refuse_shortcut(problem.to_owned());
+        }
+        if cancelled {
+            self.stop_recording();
         }
     }
 
@@ -644,6 +737,38 @@ impl HistoryPanel {
         ui.add_space(6.0);
     }
 
+    /// While a shortcut is being changed: what to press, why the last keys were
+    /// refused, and how to go back.
+    fn shortcut_bar(&self, ui: &mut Ui, look: &Look, actions: &mut Vec<PanelAction>) {
+        let Some((action, problem)) = &self.recording else { return };
+        let action = *action;
+        let frame = Frame::new()
+            .fill(look.input)
+            .stroke(Stroke::new(1.0, look.accent))
+            .corner_radius(CornerRadius::same(look.search_radius.min(8)))
+            .inner_margin(Margin::symmetric(12, 7));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let line = |ui: &mut Ui, text: String, font, color| {
+                ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).wrap());
+            };
+            line(ui, format!("{}: press the new shortcut", action.title()), look.bold(13.0), look.text);
+            match problem {
+                Some(problem) => line(ui, problem.clone(), look.font(12.5), look.danger),
+                None => {
+                    let now = &self.shortcuts[action as usize].shown;
+                    line(ui, format!("Now {now}. Esc cancels."), look.font(12.5), look.text_secondary);
+                }
+            }
+            let reset = RichText::new(format!("Reset to {}", action.default_shortcut())).font(look.font(12.5));
+            if ui.add(Button::new(reset.color(look.on_accent)).fill(look.accent)).clicked() {
+                actions.push(PanelAction::ResetShortcut(action));
+            }
+        });
+        ui.add_space(6.0);
+    }
+
     fn rename_bar(&mut self, ui: &mut Ui, look: &Look) {
         let Some((_, label)) = &mut self.renaming else { return };
         let frame = Frame::new()
@@ -665,6 +790,29 @@ impl HistoryPanel {
         });
         ui.add_space(6.0);
     }
+}
+
+/// The shortcut of a pressed key, if a shortcut can use that key. Letters are
+/// told by what is on the key. Digits also by its place, as Shift, and some
+/// layouts, turn them into punctuation.
+fn pressed_shortcut(key: Key, physical_key: Option<Key>, modifiers: Modifiers) -> Option<Shortcut> {
+    let digit = physical_key.filter(|key| matches!(key.name().as_bytes(), [b'0'..=b'9']));
+    let shortcut = Shortcut::key(key.name()).or_else(|| Shortcut::key(digit?.name()))?;
+    Some(shortcut.with(modifiers.ctrl, modifiers.alt, modifiers.shift))
+}
+
+/// The shortcut behind a cut, copy or paste event. Not only Ctrl+X, Ctrl+C and
+/// Ctrl+V arrive as these, but also Delete with Shift and Insert with Ctrl or
+/// Shift, whatever else is held. `None` for a plain cut, copy or paste, which
+/// includes Ctrl+Insert, as it looks the same as Ctrl+C.
+fn clipboard_shortcut(event: &Event, held: Modifiers) -> Option<Shortcut> {
+    let key = match event {
+        Event::Cut if held.shift => "Delete",
+        Event::Copy if held.ctrl && (held.alt || held.shift) => "Insert",
+        Event::Paste(_) | Event::PasteImage(_) if held.shift => "Insert",
+        _ => return None,
+    };
+    Some(Shortcut::key(key)?.with(held.ctrl, held.alt, held.shift))
 }
 
 fn search_font(look: &Look) -> egui::FontId {
@@ -795,6 +943,7 @@ struct MenuInfo<'p> {
     theme: ThemeId,
     settings: Settings,
     startup: &'p StartupState,
+    shortcuts: &'p [ShortcutInfo; 3],
     paused: bool,
 }
 
@@ -844,6 +993,11 @@ fn settings_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction
              exclude are never kept.",
         );
     ui.separator();
+    ui.weak("Shortcuts in any app");
+    for (action, shortcut) in ShortcutAction::ALL.into_iter().zip(info.shortcuts) {
+        shortcut_setting(ui, action, shortcut, actions);
+    }
+    ui.separator();
     count_setting(ui, "Text lines, at least", &mut next.min_text_lines, 1);
     count_setting(ui, "Text lines, at most", &mut next.max_text_lines, 1);
     count_setting(ui, "Visible items, at least", &mut next.min_visible_items, 1);
@@ -887,6 +1041,18 @@ fn startup_setting(ui: &mut Ui, startup: &StartupState, actions: &mut Vec<PanelA
             actions.push(PanelAction::SetStartup(false));
         }
     });
+}
+
+fn shortcut_setting(ui: &mut Ui, action: ShortcutAction, info: &ShortcutInfo, actions: &mut Vec<PanelAction>) {
+    let button = Button::new(action.title()).shortcut_text(info.shown.as_str());
+    if ui.add_enabled(info.variable.is_none(), button).on_hover_text("Click, then press the new shortcut.").clicked() {
+        actions.push(PanelAction::RecordShortcut(action));
+    }
+    let overridden = info.variable.map(|name| format!("Set by the variable {name}, which overrides this setting."));
+    let unavailable = (!info.works).then(|| "Not working: another app has it, or it is not a shortcut.".to_owned());
+    for note in overridden.into_iter().chain(unavailable) {
+        ui.indent((action.title(), &note), |ui| ui.add(egui::Label::new(RichText::new(&note).weak()).wrap()));
+    }
 }
 
 fn count_setting(ui: &mut Ui, label: &str, value: &mut u8, min: u8) -> Response {
@@ -1030,10 +1196,10 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
 
 #[cfg(test)]
 mod tests {
-    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack, StartupState};
+    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack, Shortcut, ShortcutAction, StartupState};
     use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
-    use super::{HistoryPanel, PanelAction, ThemeId, fit_window_height, install_theme, window_menu};
+    use super::{HistoryPanel, PanelAction, ShortcutInfo, ThemeId, fit_window_height, install_theme, window_menu};
 
     fn entry(text: &str) -> Entry {
         Entry {
@@ -1131,6 +1297,23 @@ mod tests {
         texts
     }
 
+    /// Turns the mouse wheel over the open Settings; returns the texts on
+    /// screen, those of the menus first.
+    fn scroll_settings(headless: &mut Headless, distance: f32) -> Vec<(String, Rect)> {
+        let (_, texts) = headless.frames(vec![]);
+        headless.frame(vec![Event::PointerMoved(find(&texts, "Start with Windows").center())]);
+        headless.frames(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, distance),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        let (_, mut texts) = headless.frames(vec![]);
+        texts.reverse();
+        texts
+    }
+
     #[test]
     fn settings_show_and_change_whether_windows_starts_clipcraft() {
         let old = r"C:\Users\someone\Downloads\clipcraft-v0.3.0-windows-x64\clipcraft.exe";
@@ -1158,23 +1341,115 @@ mod tests {
         }
     }
 
+    /// A shortcut as Settings shows it.
+    fn info(shown: &str, variable: Option<&'static str>) -> ShortcutInfo {
+        ShortcutInfo { shown: shown.into(), variable, works: true }
+    }
+
+    #[test]
+    fn settings_offer_each_shortcut_unless_a_variable_sets_it() {
+        for theme in ThemeId::ALL {
+            for (title, wanted) in [
+                ("Open the window", None),
+                ("Open the Pinned tab", Some(ShortcutAction::OpenPinned)),
+                ("Paste the next stack entry", Some(ShortcutAction::PasteNext)),
+            ] {
+                let mut headless = Headless::new(theme, entry("hello"));
+                headless.panel.set_shortcuts([
+                    info("Ctrl+Shift+J", Some("CLIPCRAFT_HOTKEY")),
+                    info("Ctrl+Alt+Shift+V", None),
+                    info("Ctrl+Alt+N", None),
+                ]);
+                open_settings(&mut headless);
+                let texts = scroll_settings(&mut headless, -110.0);
+                find(&texts, "Ctrl+Shift+J");
+                find(&texts, "Set by the variable CLIPCRAFT_HOTKEY, which overrides this setting.");
+                let row = find(&texts, title);
+                assert!(headless.screen.contains_rect(row), "{theme:?}: {title} is cut off");
+                let (actions, _) = headless.click(row.center(), PointerButton::Primary);
+                let wanted: Vec<_> = wanted.into_iter().map(PanelAction::RecordShortcut).collect();
+                assert_eq!(actions, wanted, "{theme:?}: {title}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_pressed_as_a_new_shortcut_do_nothing_else() {
+        let ctrl_shift = Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT;
+        let action = ShortcutAction::OpenWindow;
+        let set = |text: &str| vec![PanelAction::SetShortcut(action, Shortcut::parse(text).unwrap())];
+        for theme in ThemeId::ALL {
+            let mut headless = Headless::new(theme, entry("hello"));
+            headless.panel.set_shortcuts([info("Ctrl+Alt+V", None), info("", None), info("", None)]);
+            headless.panel.record_shortcut(action);
+            let (_, texts) = headless.frames(vec![]);
+            for text in ["Open the window: press the new shortcut", "Now Ctrl+Alt+V. Esc cancels.", "Reset to Ctrl+Alt+V"] {
+                assert!(headless.screen.contains_rect(find(&texts, text)), "{theme:?}: {text} is cut off");
+            }
+            assert_eq!(headless.frames(vec![key(Key::J, ctrl_shift), Event::Text("j".into())]).0, set("ctrl+shift+KeyJ"));
+            let shifted_digit = Event::Key {
+                key: Key::Exclamationmark,
+                physical_key: Some(Key::Num1),
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl_shift,
+            };
+            assert_eq!(headless.frames(vec![shifted_digit]).0, set("ctrl+shift+Digit1"));
+
+            for (event, reason) in [(key(Key::Enter, Modifiers::ALT), "Use a letter"), (Event::Paste("x".into()), "Cut, copy and paste")] {
+                let (actions, texts) = headless.frames(vec![event]);
+                assert_eq!(actions, [], "{theme:?}");
+                let shown = texts.iter().find(|(text, _)| text.starts_with(reason)).expect("the reason");
+                assert!(headless.screen.contains_rect(shown.1), "{theme:?}: the reason is cut off");
+            }
+            let reset = find(&headless.frames(vec![]).1, "Reset to Ctrl+Alt+V").center();
+            assert_eq!(headless.click(reset, PointerButton::Primary).0, [PanelAction::ResetShortcut(action)]);
+
+            assert_eq!(headless.frames(vec![key(Key::Escape, Modifiers::NONE)]).0, [], "Esc only cancels");
+            assert_eq!(headless.panel.recording(), None);
+            assert_eq!(headless.panel.query, "", "nothing was typed");
+            assert_eq!(headless.frames(vec![key(Key::Enter, Modifiers::NONE)]).0, [PanelAction::Paste(7)]);
+        }
+    }
+
+    #[test]
+    fn insert_and_delete_can_be_chosen_although_they_arrive_as_cut_copy_or_paste() {
+        let (ctrl, alt, shift) = (Modifiers::COMMAND | Modifiers::CTRL, Modifiers::ALT, Modifiers::SHIFT);
+        let paste = Event::Paste("x".into());
+        for (event, held, wanted) in [
+            (Event::Cut, ctrl | shift, Some("Delete")),
+            (Event::Cut, alt | shift, Some("Delete")),
+            // The app adds the Windows key, or refuses it.
+            (Event::Cut, shift, Some("Delete")),
+            (Event::Copy, ctrl | alt, Some("Insert")),
+            (Event::Copy, ctrl | shift, Some("Insert")),
+            (Event::Copy, ctrl | alt | shift, Some("Insert")),
+            (paste.clone(), alt | shift, Some("Insert")),
+            (paste.clone(), shift, Some("Insert")),
+            (Event::Cut, ctrl, None),
+            (Event::Copy, ctrl, None),
+            (paste, ctrl, None),
+        ] {
+            let mut headless = Headless::new(ThemeId::default(), entry("hello"));
+            headless.panel.record_shortcut(ShortcutAction::OpenWindow);
+            let (actions, texts) = headless.frames(vec![Event::ModifiersChanged(held), event.clone()]);
+            let set = |name| {
+                let shortcut = Shortcut::key(name).unwrap().with(held.ctrl, held.alt, held.shift);
+                PanelAction::SetShortcut(ShortcutAction::OpenWindow, shortcut)
+            };
+            assert_eq!(actions, wanted.map(set).into_iter().collect::<Vec<_>>(), "{event:?} {held:?}");
+            let refused = texts.iter().any(|(text, _)| text.starts_with("Cut, copy and paste"));
+            assert_eq!(refused, wanted.is_none(), "{event:?} {held:?}");
+        }
+    }
+
     #[test]
     fn every_theme_reaches_the_last_setting() {
         for theme in ThemeId::ALL {
             let mut headless = Headless::new(theme, entry("hello"));
             headless.panel.set_startup(StartupState::OtherPath(r"C:\Old\clipcraft.exe".into()));
-            let texts = open_settings(&mut headless);
-            headless.frame(vec![Event::PointerMoved(find(&texts, "Start with Windows").center())]);
-            let delta = egui::vec2(0.0, -2000.0);
-            let scroll = Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta,
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Wheel,
-                modifiers: Modifiers::NONE,
-            };
-            headless.frames(vec![scroll]);
-            let (_, texts) = headless.frames(vec![]);
+            open_settings(&mut headless);
+            let texts = scroll_settings(&mut headless, -2000.0);
             let screen = headless.screen;
             assert!(screen.contains_rect(find(&texts, "Content size")), "{theme:?}: the last setting is cut off");
         }
