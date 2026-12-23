@@ -12,7 +12,7 @@ mod widgets;
 
 use std::collections::HashSet;
 
-use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, Tab, filter_entries};
+use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, StartupState, Tab, filter_entries};
 use egui::{
     Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -52,6 +52,8 @@ pub enum PanelAction {
     SetPaused(bool),
     SetTheme(ThemeId),
     SetSettings(Settings),
+    /// Start ClipCraft when the user signs in, or no longer.
+    SetStartup(bool),
     Hide,
     Quit,
 }
@@ -83,6 +85,7 @@ pub struct HistoryPanel {
     theme: ThemeId,
     images: Images,
     settings: Settings,
+    startup: StartupState,
     /// Labelled entries showing their original content until the panel is
     /// shown again.
     revealed: HashSet<i64>,
@@ -187,6 +190,15 @@ impl HistoryPanel {
         self.settings = settings.clamped();
     }
 
+    pub fn startup(&self) -> &StartupState {
+        &self.startup
+    }
+
+    /// Shows whether ClipCraft starts at sign-in.
+    pub fn set_startup(&mut self, startup: StartupState) {
+        self.startup = startup;
+    }
+
     pub fn set_status(&mut self, status: Option<String>) {
         self.status = status;
     }
@@ -270,10 +282,13 @@ impl HistoryPanel {
         if background.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        let (theme, settings) = (self.theme, self.settings);
-        background.context_menu(|ui| window_menu(ui, theme, settings, paused, actions));
+        background.context_menu(|ui| window_menu(ui, &self.menu_info(paused), actions));
         paint_window(ui, look, window);
         window
+    }
+
+    fn menu_info(&self, paused: bool) -> MenuInfo<'_> {
+        MenuInfo { theme: self.theme, settings: self.settings, startup: &self.startup, paused }
     }
 
     fn shared<'a, 's>(&'a mut self, look: Look, source: ImageSource<'s>, actions: &'a mut Vec<PanelAction>) -> Shared<'a, 's> {
@@ -456,8 +471,7 @@ impl HistoryPanel {
                 self.tabs_row(ui, look);
                 ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
                     let more = ui.add(icon_button(Icon::More, 16.0, look.text)).on_hover_text("More");
-                    let (theme, settings) = (self.theme, self.settings);
-                    Popup::menu(&more).show(|ui| window_menu(ui, theme, settings, paused, actions));
+                    Popup::menu(&more).show(|ui| window_menu(ui, &self.menu_info(paused), actions));
                     let width = (ui.available_width() * 0.62).clamp(200.0, 520.0);
                     let row = EguiLayout::left_to_right(Align::Center);
                     ui.allocate_ui_with_layout(Vec2::new(width, 44.0), row, |ui| self.search(ui, look, paused, actions));
@@ -537,16 +551,15 @@ impl HistoryPanel {
 
     /// The ⋯ menu, the theme picker and the "Paused" chip, right to left.
     fn search_buttons(&self, ui: &mut Ui, look: &Look, paused: bool, actions: &mut Vec<PanelAction>) {
-        let (theme, settings) = (self.theme, self.settings);
         // Every theme keeps the ⋯ menu, so the theme can always be changed;
         // Shelf has it beside the search box instead.
         if look.layout != Layout::Shelf {
             let more = ui.add(icon_button(Icon::More, 16.0, look.text_secondary)).on_hover_text("More");
-            Popup::menu(&more).show(|ui| window_menu(ui, theme, settings, paused, actions));
+            Popup::menu(&more).show(|ui| window_menu(ui, &self.menu_info(paused), actions));
         }
         if look.theme_button {
             let palette = ui.add(icon_button(Icon::Palette, 18.0, look.text_secondary)).on_hover_text("Theme");
-            Popup::menu(&palette).show(|ui| theme_menu(ui, theme, actions));
+            Popup::menu(&palette).show(|ui| theme_menu(ui, self.theme, actions));
         }
         if paused {
             pill(ui, look, "Paused");
@@ -777,17 +790,29 @@ fn theme_menu(ui: &mut Ui, current: ThemeId, actions: &mut Vec<PanelAction>) {
 /// The app's name and version; every crate shares the workspace's version.
 const VERSION: &str = concat!("ClipCraft ", env!("CARGO_PKG_VERSION"));
 
-fn window_menu(ui: &mut Ui, theme: ThemeId, settings: Settings, paused: bool, actions: &mut Vec<PanelAction>) {
+/// What the window's menu shows.
+struct MenuInfo<'p> {
+    theme: ThemeId,
+    settings: Settings,
+    startup: &'p StartupState,
+    paused: bool,
+}
+
+fn window_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction>) {
     ui.set_min_width(190.0);
-    let pause = if paused { "Resume capture" } else { "Pause capture" };
+    let pause = if info.paused { "Resume capture" } else { "Pause capture" };
     if ui.button(pause).clicked() {
-        actions.push(PanelAction::SetPaused(!paused));
+        actions.push(PanelAction::SetPaused(!info.paused));
     }
     if ui.button("Clear unpinned items").clicked() {
         actions.push(PanelAction::ClearUnpinned);
     }
-    ui.menu_button("Theme", |ui| theme_menu(ui, theme, actions));
-    ui.menu_button("Settings", |ui| settings_menu(ui, settings, actions));
+    ui.menu_button("Theme", |ui| theme_menu(ui, info.theme, actions));
+    ui.menu_button("Settings", |ui| {
+        // The lowest windows cannot show every setting at once.
+        let height = ui.ctx().content_rect().height() - 30.0;
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| settings_menu(ui, info, actions));
+    });
     ui.separator();
     if ui.add(Button::new("Hide").shortcut_text("Esc")).clicked() {
         actions.push(PanelAction::Hide);
@@ -800,15 +825,18 @@ fn window_menu(ui: &mut Ui, theme: ThemeId, settings: Settings, paused: bool, ac
 }
 
 /// The settings the Win+V Panel Tweaks mod offers, as far as they apply to
-/// ClipCraft's own window. Every change is saved at once.
-fn settings_menu(ui: &mut Ui, settings: Settings, actions: &mut Vec<PanelAction>) {
+/// ClipCraft's own window, and those of ClipCraft itself. Every change is
+/// saved at once.
+fn settings_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction>) {
     ui.set_min_width(300.0);
+    let settings = info.settings;
     let mut next = settings;
     ui.checkbox(&mut next.win_v, "Open ClipCraft with Win+V")
         .on_hover_text(
             "Win+V opens ClipCraft instead of Windows' clipboard panel while ClipCraft runs. \
              Nothing in Windows is changed: Windows' panel comes back when this is off or ClipCraft quits.",
         );
+    startup_setting(ui, info.startup, actions);
     ui.checkbox(&mut next.quick_paste, "Quick-paste with Alt+1 to Alt+9");
     ui.checkbox(&mut next.include_browser_private, "Keep Chrome and Edge copies marked not for history")
         .on_hover_text(
@@ -831,6 +859,31 @@ fn settings_menu(ui: &mut Ui, settings: Settings, actions: &mut Vec<PanelAction>
     if next != settings {
         actions.push(PanelAction::SetSettings(next));
     }
+}
+
+/// Shows what Windows will do at sign-in, which the user can also change
+/// outside ClipCraft.
+fn startup_setting(ui: &mut Ui, startup: &StartupState, actions: &mut Vec<PanelAction>) {
+    let can_change = !matches!(startup, StartupState::Unavailable | StartupState::TurnedOffInWindows);
+    let mut on = *startup == StartupState::On;
+    let checkbox = ui.add_enabled(can_change, egui::Checkbox::new(&mut on, "Start with Windows"));
+    if checkbox.on_hover_text("Starts ClipCraft hidden in the tray when you sign in.").changed() {
+        actions.push(PanelAction::SetStartup(on));
+    }
+    let note = match startup {
+        StartupState::Off | StartupState::On => return,
+        StartupState::Unavailable => "Windows' list of startup apps cannot be read.".to_owned(),
+        StartupState::TurnedOffInWindows => {
+            "Turned off in Windows. Turn it on in Task Manager › Startup apps.".to_owned()
+        }
+        StartupState::OtherPath(path) => format!("Set for another path: {path}. Tick to start this copy instead."),
+    };
+    ui.indent("startup-note", |ui| {
+        ui.add(egui::Label::new(RichText::new(note).weak()).wrap());
+        if *startup != StartupState::Unavailable && ui.button("Remove from startup apps").clicked() {
+            actions.push(PanelAction::SetStartup(false));
+        }
+    });
 }
 
 fn count_setting(ui: &mut Ui, label: &str, value: &mut u8, min: u8) -> Response {
@@ -974,10 +1027,10 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
 
 #[cfg(test)]
 mod tests {
-    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack};
+    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack, StartupState};
     use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
-    use super::{HistoryPanel, PanelAction, Settings, ThemeId, fit_window_height, install_theme, window_menu};
+    use super::{HistoryPanel, PanelAction, ThemeId, fit_window_height, install_theme, window_menu};
 
     fn entry(text: &str) -> Entry {
         Entry {
@@ -1061,6 +1114,64 @@ mod tests {
             let (_, mut texts) = self.click(find(&texts, title).center(), PointerButton::Secondary);
             texts.reverse();
             texts
+        }
+    }
+
+    /// Opens the window's menu from its edge, then Settings; returns the texts
+    /// on screen, those of the menus first.
+    fn open_settings(headless: &mut Headless) -> Vec<(String, Rect)> {
+        let (_, mut texts) = headless.click(Pos2::new(3.0, 60.0), PointerButton::Secondary);
+        texts.reverse();
+        let settings = texts.iter().find(|(text, _)| text.starts_with("Settings")).expect("a Settings item").1;
+        let (_, mut texts) = headless.click(settings.center(), PointerButton::Primary);
+        texts.reverse();
+        texts
+    }
+
+    #[test]
+    fn settings_show_and_change_whether_windows_starts_clipcraft() {
+        let old = r"C:\Users\someone\Downloads\clipcraft-v0.3.0-windows-x64\clipcraft.exe";
+        for theme in ThemeId::ALL {
+            for (state, item, wanted) in [
+                (StartupState::Off, "Start with Windows", Some(true)),
+                (StartupState::On, "Start with Windows", Some(false)),
+                (StartupState::OtherPath(old.into()), "Start with Windows", Some(true)),
+                (StartupState::OtherPath(old.into()), "Remove from startup apps", Some(false)),
+                (StartupState::TurnedOffInWindows, "Start with Windows", None),
+                (StartupState::TurnedOffInWindows, "Remove from startup apps", Some(false)),
+                (StartupState::Unavailable, "Start with Windows", None),
+            ] {
+                let mut headless = Headless::new(theme, entry("hello"));
+                headless.panel.set_startup(state.clone());
+                let texts = open_settings(&mut headless);
+                let rect = find(&texts, item);
+                assert!(headless.screen.contains_rect(rect), "{theme:?} {state:?}: {item} is cut off");
+                let (actions, _) = headless.click(rect.center(), PointerButton::Primary);
+                let wanted: Vec<_> = wanted.into_iter().map(PanelAction::SetStartup).collect();
+                assert_eq!(actions, wanted, "{theme:?} {state:?}: {item}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_theme_reaches_the_last_setting() {
+        for theme in ThemeId::ALL {
+            let mut headless = Headless::new(theme, entry("hello"));
+            headless.panel.set_startup(StartupState::OtherPath(r"C:\Old\clipcraft.exe".into()));
+            let texts = open_settings(&mut headless);
+            headless.frame(vec![Event::PointerMoved(find(&texts, "Start with Windows").center())]);
+            let delta = egui::vec2(0.0, -2000.0);
+            let scroll = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            };
+            headless.frames(vec![scroll]);
+            let (_, texts) = headless.frames(vec![]);
+            let screen = headless.screen;
+            assert!(screen.contains_rect(find(&texts, "Content size")), "{theme:?}: the last setting is cut off");
         }
     }
 
@@ -1210,7 +1321,7 @@ mod tests {
     #[test]
     fn window_menu_shows_the_version() {
         let mut output = Context::default().run_ui(RawInput::default(), |ui| {
-            window_menu(ui, ThemeId::default(), Settings::default(), false, &mut Vec::new());
+            window_menu(ui, &HistoryPanel::default().menu_info(false), &mut Vec::new());
         });
         let version = format!("ClipCraft {}", env!("CARGO_PKG_VERSION"));
         let shown = output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == version));

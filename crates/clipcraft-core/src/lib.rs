@@ -9,6 +9,7 @@ pub mod flavor;
 pub mod retention;
 pub mod settings;
 pub mod stack;
+pub mod startup;
 
 pub use color::{ColorFormat, Rgba};
 pub use entry::{Captured, Entry, EntryKind, ImageMeta, PasteAs, RgbaImage};
@@ -17,3 +18,4 @@ pub use flavor::{TextFlavor, text_flavor};
 pub use retention::{PruneCandidate, Retention};
 pub use settings::{MAX_LABEL_CHARS, Settings, limit_label};
 pub use stack::PasteStack;
+pub use startup::StartupState;

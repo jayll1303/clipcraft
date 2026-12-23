@@ -146,11 +146,12 @@ with the version, which is also in the file properties of `clipcraft.exe`.
 | `CLIPCRAFT_PINNED_HOTKEY` | `Ctrl+Alt+Shift+V` | Shortcut that opens the Pinned tab; empty turns it off |
 
 The window's ⋯ menu › Settings changes the rest, saved at once in the
-`settings` file:
+`settings` file (Start with Windows is kept by Windows instead):
 
 | Setting | Default | Effect |
 |---|---|---|
 | Open ClipCraft with Win+V | off | Win+V opens ClipCraft instead of Windows' clipboard panel; see below |
+| Start with Windows | off | Starts ClipCraft hidden in the tray when you sign in; see below |
 | Quick-paste with Alt+1 to Alt+9 | on | Off hides the hints and the shortcuts |
 | Keep Chrome and Edge copies marked not for history | off | Keeps Incognito and InPrivate copies; password-manager exclusions still apply |
 | Text lines, at least / at most | 1 / 1 | Lines each text entry reserves and wraps to in list themes |
@@ -167,6 +168,20 @@ changed and no administrator rights are needed: Windows' own panel comes back
 as soon as the setting is off or ClipCraft quits or crashes. Windows does not
 pass keys to the hook while an app running as administrator has focus, so
 Win+V opens Windows' panel there.
+
+**Start with Windows.** This adds one value, `jayll1303.ClipCraft`, to
+`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, for your
+account only and without administrator rights. Turning it off removes that value
+and nothing else. Settings shows what Windows will really do:
+
+- If you turned ClipCraft off in Task Manager › Startup apps, Settings says so.
+  ClipCraft does not undo that; turn it on again in Task Manager.
+- If the value names another path, because `clipcraft.exe` was moved or another
+  copy was turned on, Settings shows that path. Tick the setting to start the
+  copy that is running.
+
+Turn the setting off before you delete ClipCraft. Windows ignores a value whose
+program is gone, but keeps it in the list.
 
 ## Privacy
 
