@@ -11,10 +11,11 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// How often the hook is installed again, in milliseconds. Microsoft documents
-/// that Windows may remove a hook that answers too late, as on an overloaded
-/// computer, without a way to find out.
-const RENEW_EVERY: u32 = 10_000;
+/// How often the hook is checked, in milliseconds. Microsoft documents that
+/// Windows may remove a hook that answers too late, as on an overloaded
+/// computer, without a way to find out. So the hook is installed again if it
+/// saw no key since the last check; see [`Keys::may_be_lost`].
+const CHECK_EVERY: u32 = 10_000;
 
 /// Runs on the hook's thread for each Win+V; must return quickly.
 pub type OnPress = Arc<dyn Fn() + Send + Sync>;
@@ -92,14 +93,27 @@ pub struct Keys {
     opening: bool,
     /// The sent Alt went down; its release is to be masked.
     alt_sent: bool,
+    /// A key came since the last [`Keys::may_be_lost`].
+    seen: bool,
 }
 
 impl Keys {
     pub const fn new() -> Keys {
-        Keys { typed_v: None, sent_v: None, open_on_release: false, opening: false, alt_sent: false }
+        Keys { typed_v: None, sent_v: None, open_on_release: false, opening: false, alt_sent: false, seen: false }
+    }
+
+    /// Whether to install the hook again. A key seen since the last call shows
+    /// that the hook is there, and that someone is typing, when a key could get
+    /// lost between the old hook and the new one. For the same reason it waits
+    /// while Windows says that one of the hook's keys is `held`. A held V that
+    /// Windows never got is not among those, but it repeats, so it is seen.
+    pub fn may_be_lost(&mut self, held: bool) -> bool {
+        let seen = std::mem::take(&mut self.seen);
+        !seen && !held
     }
 
     pub fn key(&mut self, key: Key) -> Verdict {
+        self.seen = true;
         if key.down && !key.injected {
             // A typed key ends the wait for the focus Alt tap.
             self.opening = false;
@@ -180,7 +194,7 @@ impl WinV {
         let mut hook = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
         match (enabled, hook.take()) {
             (true, Some(running)) => *hook = Some(running),
-            (true, None) => *hook = Some(imp::Hook::start(Arc::clone(&self.on_press), RENEW_EVERY)?),
+            (true, None) => *hook = Some(imp::Hook::start(Arc::clone(&self.on_press), CHECK_EVERY)?),
             (false, Some(running)) => running.stop(),
             (false, None) => {}
         }
@@ -246,13 +260,13 @@ mod imp {
     }
 
     impl Hook {
-        pub fn start(on_press: OnPress, renew_every: u32) -> Result<Hook, String> {
+        pub fn start(on_press: OnPress, check_every: u32) -> Result<Hook, String> {
             *KEYS.lock().unwrap_or_else(PoisonError::into_inner) = Keys::new();
             *ON_PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(on_press);
             let (started, result) = mpsc::channel();
             let thread = std::thread::Builder::new()
                 .name("clipcraft-win-v".into())
-                .spawn(move || run(&started, renew_every))
+                .spawn(move || run(&started, check_every))
                 .map_err(|e| e.to_string())?;
             match result.recv() {
                 Ok(Ok(thread_id)) => Ok(Hook { thread_id, thread }),
@@ -279,7 +293,7 @@ mod imp {
 
     /// Installs the hook and pumps messages until `WM_QUIT`, as a
     /// low-level hook needs its thread to keep reading messages.
-    fn run(started: &mpsc::Sender<Result<u32, String>>, renew_every: u32) {
+    fn run(started: &mpsc::Sender<Result<u32, String>>, check_every: u32) {
         stop_raw_keyboard_input();
         // SAFETY: plain Win32 calls; the hook is removed on this same thread
         // before it ends, and the timer ends with the thread.
@@ -290,12 +304,13 @@ mod imp {
                 return;
             }
             let _ = started.send(Ok(GetCurrentThreadId()));
-            SetTimer(std::ptr::null_mut(), 0, renew_every, None);
+            SetTimer(std::ptr::null_mut(), 0, check_every, None);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_TIMER {
-                    // Keys reach either hook only through GetMessageW, so none
-                    // is missed or seen twice here.
+                if msg.message == WM_TIMER && may_be_lost() {
+                    // The new hook is there before the old one goes. Microsoft
+                    // does not say what happens to a key pressed at this very
+                    // moment, so it could be missed.
                     let renewed = install();
                     if !renewed.is_null() {
                         UnhookWindowsHookEx(hook);
@@ -311,6 +326,11 @@ mod imp {
             }
             UnhookWindowsHookEx(hook);
         }
+    }
+
+    fn may_be_lost() -> bool {
+        let held = [VK_LWIN, VK_RWIN, VK_MENU, vk::V as u16].into_iter().any(held);
+        KEYS.lock().unwrap_or_else(PoisonError::into_inner).may_be_lost(held)
     }
 
     fn install() -> HHOOK {
@@ -416,7 +436,7 @@ mod imp {
     pub struct Hook;
 
     impl Hook {
-        pub fn start(_on_press: OnPress, _renew_every: u32) -> Result<Hook, String> {
+        pub fn start(_on_press: OnPress, _check_every: u32) -> Result<Hook, String> {
             Err("Win+V can only be taken over on Windows".into())
         }
 
@@ -609,6 +629,22 @@ mod tests {
         assert_eq!(keys.send(vk::LALT, false), Verdict::MaskAltRelease);
         assert_eq!(keys.send(vk::LALT, true), Verdict::Pass);
         assert_eq!(keys.send(vk::LALT, false), Verdict::Pass, "only the first tap after opening");
+    }
+
+    #[test]
+    fn the_hook_is_installed_again_only_after_a_quiet_time_with_no_key_held() {
+        let mut keys = Keyboard::default();
+        assert!(keys.keys.may_be_lost(false), "it saw nothing");
+        keys.down(L);
+        assert!(!keys.keys.may_be_lost(false), "someone types, and the hook works");
+        assert!(keys.keys.may_be_lost(false), "nothing since then");
+        assert!(!keys.keys.may_be_lost(true));
+
+        keys.down(vk::LWIN);
+        assert_eq!(keys.down(vk::V), Verdict::SwallowAndMask);
+        assert!(!keys.keys.may_be_lost(false));
+        assert_eq!(keys.down(vk::V), Verdict::Swallow);
+        assert!(!keys.keys.may_be_lost(false), "a held V repeats");
     }
 
     #[test]
