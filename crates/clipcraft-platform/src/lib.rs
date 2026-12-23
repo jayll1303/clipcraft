@@ -1,5 +1,6 @@
 //! The system clipboard: noticing new content, skipping what other apps mark
 //! as private, writing an entry back and pressing Ctrl+V in the target app.
+//! Also whether ClipCraft starts when the user signs in.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,9 @@ use std::time::Duration;
 use clipcraft_core::{Captured, RgbaImage};
 
 mod marker;
+mod startup;
+
+pub use startup::Startup;
 
 /// How often the clipboard is checked for a change.
 const POLL_INTERVAL: Duration = Duration::from_millis(300);

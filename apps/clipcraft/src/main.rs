@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clipcraft_core::{Captured, Entry, PasteAs, PasteStack, Retention, Settings, Tab};
-use clipcraft_platform::{SystemClipboard, cursor_position, send_paste_keystroke};
+use clipcraft_platform::{Startup, SystemClipboard, cursor_position, send_paste_keystroke};
 use clipcraft_storage::Store;
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
 use clipcraft_win_v::{WinV, modifiers_held};
@@ -175,6 +175,7 @@ fn main() -> eframe::Result {
                 hotkey_status,
                 shortcut,
                 win_v,
+                startup: Startup::new(),
                 instance,
                 dir,
                 theme,
@@ -332,6 +333,7 @@ struct Parts {
     hotkey_status: Option<String>,
     shortcut: Option<String>,
     win_v: WinV,
+    startup: Startup,
     instance: instance::PrimaryGuard,
     dir: PathBuf,
     theme: ThemeId,
@@ -350,6 +352,8 @@ struct ClipCraft {
     shortcut: Option<String>,
     /// Win+V opening ClipCraft instead of Windows' panel, when turned on.
     win_v: WinV,
+    /// Whether Windows starts ClipCraft at sign-in.
+    startup: Startup,
     /// Kept alive so a second launch finds this instance.
     _instance: instance::PrimaryGuard,
     panel: HistoryPanel,
@@ -389,6 +393,7 @@ impl ClipCraft {
             hotkeys: parts.hotkeys,
             shortcut: parts.shortcut,
             win_v: parts.win_v,
+            startup: parts.startup,
             _instance: parts.instance,
             panel: HistoryPanel::default(),
             dir: parts.dir,
@@ -415,6 +420,7 @@ impl ClipCraft {
             app.report("Could not take over Win+V", taken);
         }
         app.show_shortcut();
+        app.panel.set_startup(app.startup.state());
         app.panel.reset_for_show(Tab::All);
         app.prune();
         app.reload();
@@ -464,6 +470,8 @@ impl ClipCraft {
 
     fn show(&mut self, ctx: &egui::Context, tab: Tab) {
         self.panel.reset_for_show(tab);
+        // It may have been changed in Task Manager meanwhile.
+        self.panel.set_startup(self.startup.state());
         self.reload();
         self.visible = true;
         self.was_focused = false;
@@ -550,6 +558,12 @@ impl ClipCraft {
         self.report("Could not save the settings", saved);
     }
 
+    fn set_startup(&mut self, on: bool) {
+        let changed = self.startup.set(on);
+        self.report("Could not change whether ClipCraft starts with Windows", changed);
+        self.panel.set_startup(self.startup.state());
+    }
+
     /// Switches theme, resizes the window to the theme's layout and
     /// remembers the choice.
     fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
@@ -625,6 +639,10 @@ impl ClipCraft {
             }
             PanelAction::SetSettings(settings) => {
                 self.set_settings(ctx, settings);
+                Ok(())
+            }
+            PanelAction::SetStartup(on) => {
+                self.set_startup(on);
                 Ok(())
             }
             PanelAction::ToggleQueued(id) => {
@@ -806,7 +824,7 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Tab};
-    use clipcraft_platform::SystemClipboard;
+    use clipcraft_platform::{Startup, SystemClipboard};
     use clipcraft_storage::Store;
     use clipcraft_ui::{PanelAction, ThemeId};
     use clipcraft_win_v::WinV;
@@ -845,6 +863,7 @@ mod tests {
             hotkey_status: None,
             shortcut: None,
             win_v: WinV::new(|| {}),
+            startup: Startup::at(&startup_key(&dir), &dir.join("clipcraft.exe")),
             instance: instance::claim(&dir).unwrap().unwrap().serve(sender),
             dir: dir.clone(),
             theme: ThemeId::default(),
@@ -852,6 +871,41 @@ mod tests {
             parked: Parked::Waiting,
         };
         (ClipCraft::new(ctx, parts, false), dir)
+    }
+
+    /// A registry key of the test's own instead of Windows' list of startup
+    /// apps. It exists only once a test turns the setting on.
+    fn startup_key(dir: &std::path::Path) -> String {
+        format!(r"Software\{}", dir.file_name().unwrap().to_str().unwrap())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn starting_with_windows_can_be_turned_on_and_off_and_is_read_again_when_shown() {
+        use clipcraft_core::StartupState;
+
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "startup");
+        assert_eq!(app.startup.state(), StartupState::Off, "off by default");
+        let exe = dir.join("clipcraft.exe");
+        std::fs::write(&exe, "").unwrap();
+        app.handle_action(&ctx, PanelAction::SetStartup(true));
+        let on = (app.startup.state(), app.panel.startup().clone());
+        // As Task Manager or another copy would, behind ClipCraft's back.
+        let other = dir.join("other.exe");
+        std::fs::write(&other, "").unwrap();
+        Startup::at(&startup_key(&dir), &other).set(true).unwrap();
+        frame(&mut app, &ctx, vec![AppEvent::ShowWindow]);
+        let changed = app.panel.startup().clone();
+        app.handle_action(&ctx, PanelAction::SetStartup(false));
+        let off = (app.startup.state(), app.panel.startup().clone());
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all(startup_key(&dir)).unwrap();
+
+        assert_eq!(on, (StartupState::On, StartupState::On));
+        assert_eq!(changed, StartupState::OtherPath(other.to_str().unwrap().into()));
+        assert_eq!(off, (StartupState::Off, StartupState::Off));
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

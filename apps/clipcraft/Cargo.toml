@@ -21,6 +21,9 @@ tray-icon.workspace = true
 [dev-dependencies]
 arboard.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+winreg.workspace = true
+
 [build-dependencies]
 winresource.workspace = true
 
