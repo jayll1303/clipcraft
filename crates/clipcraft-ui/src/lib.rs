@@ -1461,6 +1461,23 @@ mod tests {
     }
 
     #[test]
+    fn long_notes_and_links_stay_clear_of_the_paper_cards_hint() {
+        let note = "Ask the printer about thick cream paper, then send the final poster to everyone";
+        let link = "https://example.com/a/rather/long/path/that/never/fits/on/one/card";
+        let (default_size, min_size) = ThemeId::Paper.window_size();
+        for size in [default_size, min_size] {
+            for text in [note, link] {
+                let mut headless = Headless::new(ThemeId::Paper, entry(text));
+                headless.screen = Rect::from_min_size(Pos2::ZERO, size);
+                let (_, texts) = headless.frames(vec![]);
+                let (shown, hint) = (find(&texts, text), find(&texts, "Alt 1"));
+                assert!(shown.height() < 40.0, "{size:?}: more than one line of {text}: {shown:?}");
+                assert!(!shown.intersects(hint), "{size:?}: {text} at {shown:?} is under {hint:?}");
+            }
+        }
+    }
+
+    #[test]
     fn every_theme_offers_a_colour_in_each_format() {
         for theme in ThemeId::ALL {
             for format in ColorFormat::ALL {
