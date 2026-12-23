@@ -667,16 +667,19 @@ mod live_tests {
         };
         assert!(opens(), "Win+V is taken");
 
-        // Windows waits for an answer for one second at most.
-        delay.store(1100, Ordering::SeqCst);
+        // The hook's thread stands still while many keys go by, each of which
+        // Windows holds back for up to a second.
+        delay.store(20_000, Ordering::SeqCst);
         let start = Instant::now();
-        while opens() {
-            assert!(start.elapsed() < Duration::from_secs(40), "Windows kept the slow hook");
-            std::thread::sleep(Duration::from_millis(1100));
-        }
-        println!("removed by Windows after {} presses and {:?}", presses.load(Ordering::SeqCst), start.elapsed());
-
+        press_win_v();
         delay.store(0, Ordering::SeqCst);
+        while start.elapsed() < Duration::from_secs(21) {
+            send(vk::SILENT, true);
+            send(vk::SILENT, false);
+        }
+        assert!(!opens(), "Windows kept the slow hook");
+        println!("removed by Windows after {:?}", start.elapsed());
+
         while !opens() {
             assert!(start.elapsed() < Duration::from_secs(60), "Win+V never came back");
         }
