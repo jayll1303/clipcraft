@@ -156,6 +156,22 @@ row of tall cards. Pick one from the tray menu, the window's ⋯ menu or a
 right-click on an empty part of the window. The choice is kept in a `theme` file
 next to the history.
 
+| Command | Compact | Liquid Glass |
+|:---:|:---:|:---:|
+| <img src="docs/themes/command.png" width="260" alt="Command theme: a dark list with key hints along the bottom"> | <img src="docs/themes/compact.png" width="260" alt="Compact theme: a light list with thin rows"> | <img src="docs/themes/liquid-glass.png" width="260" alt="Liquid Glass theme: a pale list of rounded, translucent rows"> |
+| **OLED** | **Terminal** | **Paper** |
+| <img src="docs/themes/oled.png" width="260" alt="OLED theme: a black list with a white selected row"> | <img src="docs/themes/terminal.png" width="260" alt="Terminal theme: green text on black in a double frame"> | <img src="docs/themes/paper.png" width="260" alt="Paper theme: two columns of cards with handwritten notes"> |
+
+| Studio | Neo-brutalism |
+|:---:|:---:|
+| <img src="docs/themes/studio.png" width="460" alt="Studio theme: a list beside a large preview with a Paste button"> | <img src="docs/themes/neo-brutalism.png" width="300" alt="Neo-brutalism theme: two columns of bright cards with hard shadows"> |
+
+<p align="center"><img src="docs/themes/shelf.png" width="760" alt="Shelf theme: a row of tall cards"><br><b>Shelf</b></p>
+
+The pictures are drawn without opening a window, from made-up entries. After a
+change to a theme, draw them again on Windows, which has the fonts:
+`cargo run --release -p clipcraft-ui --example theme-pictures -- docs/themes`.
+
 Closing the window hides it; quit from the tray menu. The window's ⋯ menu ends
 with the version, which is also in the file properties of `clipcraft.exe`.
 
