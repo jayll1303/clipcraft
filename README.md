@@ -36,11 +36,13 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   paused from the window or the tray.
 - History stays in one local SQLite file. Unpinned entries expire after 30
   days, past 500 entries or past 256 MB of images.
+- [Backs up](#backup-and-restore) the history and the settings to one file, and
+  says what restoring it changes before it does.
 
 See [the feature inventory](plans/261222-0248-port-clipboard-mods/feature-inventory.md)
 for what came over from Win+V and Win+V Panel Tweaks and what did not.
 
-Planned: collections and smart lists, snippets and backup/export.
+Planned: collections and smart lists, and snippets.
 
 ## Download
 
@@ -238,6 +240,30 @@ and nothing else. Settings shows what Windows will really do:
 Turn the setting off before you delete ClipCraft. Windows ignores a value whose
 program is gone, but keeps it in the list.
 
+## Backup and restore
+
+The window's ⋯ menu › **Back up to a file…** saves the whole history (text with
+its formatting, colours, images, pins and labels) and the settings, theme and
+shortcuts included, to one `.clipcraft` file. The file is **not encrypted**:
+anyone who can open it can read what you copied. It is an ordinary SQLite
+database, so other programs can read the exported entries too.
+
+**Restore a backup…** first shows what would change: how many entries are added,
+pinned or labelled, and every setting with its old and new value. Nothing changes
+until you choose **Restore**; `Esc` cancels.
+
+- **Your history.** Entries are added to it. None are deleted or unpinned. Where
+  an entry has another label in the backup, the backup's label replaces yours.
+- **Limits.** Pinned entries always come back. Others come back, newest first,
+  while the history has room for them; the rest are left out, and the page says
+  how many. Entries last used more than 15 days ago count as used 15 days ago, so
+  they are not removed at once for being old.
+- **Settings.** All are replaced by the backup's, except the window's size. A
+  shortcut that another app has keeps its previous keys, and ClipCraft says so.
+  **Start with Windows** is not in the backup: Windows keeps it for each computer.
+- **Refused.** Files that are not backups, are damaged or come from a newer
+  ClipCraft are refused, and nothing changes.
+
 ## Privacy
 
 History stays in one SQLite file on this machine. Content marked by password
@@ -246,14 +272,14 @@ managers (`ExcludeClipboardContentFromMonitorProcessing`,
 The one exception is opt-in: with "Keep Chrome and Edge copies marked not for
 history" on, a Chrome or Edge copy whose only mark is
 `CanIncludeInClipboardHistory = 0` is kept. Labels hide what an entry holds on
-screen; they do not encrypt it. Nothing is sent over the network.
+screen; they do not encrypt it, and neither does a [backup](#backup-and-restore). Nothing is sent over the network.
 
 ## Architecture
 
 | Crate | Role |
 |---|---|
 | `clipcraft-core` | Entry model, colour parsing, search, retention |
-| `clipcraft-storage` | SQLite history, dedupe, thumbnails |
+| `clipcraft-storage` | SQLite history, dedupe, thumbnails, backups |
 | `clipcraft-platform` | Clipboard watching and writing, Ctrl+V keystroke, Start with Windows |
 | `clipcraft-win-v` | Win+V takeover through a keyboard hook |
 | `clipcraft-ui` | egui history panel |

@@ -1,6 +1,8 @@
 //! The clipboard history on disk: one SQLite file holding text, colours and
 //! images (as PNG plus a small thumbnail), deduplicated by content hash.
 
+mod backup;
+
 use std::io::Cursor;
 use std::path::Path;
 
@@ -8,6 +10,8 @@ use clipcraft_core::{Captured, Entry, EntryKind, ImageMeta, PruneCandidate, Rete
 use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage as Buffer};
 use rusqlite::{Connection, OptionalExtension, params};
+
+pub use backup::{Backup, BackupInfo};
 
 /// Longest side of a stored thumbnail, in pixels.
 pub const THUMBNAIL_SIZE: u32 = 400;
@@ -20,6 +24,18 @@ pub enum StoreError {
     Image(#[from] image::ImageError),
     #[error("image data does not match its {0} × {1} size")]
     BadImage(u32, u32),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("this file name cannot be used")]
+    BadPath,
+    #[error("this is the file ClipCraft keeps its history in; choose another name")]
+    OwnHistory,
+    #[error("this file is not a ClipCraft backup")]
+    NotABackup,
+    #[error("this backup was made by a newer ClipCraft; update ClipCraft first")]
+    NewerBackup,
+    #[error("this backup is damaged")]
+    DamagedBackup,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

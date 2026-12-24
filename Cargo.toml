@@ -25,6 +25,7 @@ enigo = "0.6"
 global-hotkey = "0.11"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
+rfd = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
 tray-icon = "0.28"
