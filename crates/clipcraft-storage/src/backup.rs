@@ -1,10 +1,14 @@
 //! Backups: one SQLite file that holds a copy of the history and, in the
-//! table `backup`, the settings and when and by which version it was made.
+//! table `backup`, the settings, when and by which version it was made, and a
+//! checksum of it all.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use clipcraft_core::{EntryKind, EntryState, RestoreChange, RestorePlan, RestoreSummary, Retention, limit_label, plan_restore};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use clipcraft_core::{Captured, EntryKind, EntryState, RestoreChange, RestorePlan, RestoreSummary, Retention, RgbaImage, limit_label, plan_restore};
+use image::ImageFormat;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
 
 use crate::{Result, SCHEMA_VERSION, Store, StoreError};
 
@@ -27,7 +31,8 @@ pub struct Backup {
 }
 
 impl Backup {
-    /// Opens and checks a backup without changing the file.
+    /// Opens a backup and checks all of its content, without changing the file.
+    /// Takes a while with many images.
     pub fn open(path: &Path) -> Result<Backup> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         // The file may come from anywhere: run no code its schema may hold.
@@ -57,6 +62,10 @@ impl Backup {
             settings: value("settings")?,
             theme: value("theme")?,
         };
+        if value("checksum")? != checksum(&db)? {
+            return Err(StoreError::DamagedBackup);
+        }
+        check_entries(&db)?;
         Ok(Backup { db, path: path.to_owned(), info })
     }
 }
@@ -70,17 +79,7 @@ impl Store {
         if self.db.path().is_some_and(|own| same(Path::new(own), path)) {
             return Err(StoreError::OwnHistory);
         }
-        let mut part = path.as_os_str().to_owned();
-        part.push(format!(".{}.part", std::process::id()));
-        let part = PathBuf::from(part);
-        let written = self.write_backup(&part, info).and_then(|count| {
-            std::fs::rename(&part, path)?;
-            Ok(count)
-        });
-        if written.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        written
+        replace_file(path, |part| self.write_backup(part, info))
     }
 
     fn write_backup(&self, path: &Path, info: &BackupInfo) -> Result<usize> {
@@ -97,6 +96,7 @@ impl Store {
         ] {
             db.execute("INSERT INTO backup (key, value) VALUES (?1, ?2)", [key, value])?;
         }
+        db.execute("INSERT INTO backup (key, value) VALUES ('checksum', ?1)", [checksum(&db)?])?;
         db.execute_batch("COMMIT")?;
         let count: i64 = db.query_row("SELECT count(*) FROM entries", [], |row| row.get(0))?;
         db.close().map_err(|(_, e)| e)?;
@@ -127,34 +127,26 @@ impl Store {
     }
 
     fn add_from(&self, backup: &Backup, id: i64, used_at: i64) -> Result<()> {
-        let mut statement = backup.db.prepare_cached(
-            "SELECT kind, text, label, pinned, hash, created_at, width, height, png, thumb, html FROM entries WHERE id = ?1",
-        )?;
+        let mut statement = backup.db.prepare_cached(&format!("SELECT {BACKUP_COLUMNS} FROM entries WHERE id = ?1"))?;
         let mut rows = statement.query([id])?;
-        let row = rows.next()?.ok_or(StoreError::DamagedBackup)?;
-        let kind = EntryKind::from_code(row.get(0)?).ok_or(StoreError::DamagedBackup)?;
-        let size: (Option<u32>, Option<u32>) = (row.get(6)?, row.get(7)?);
-        let (png, thumb): (Option<Vec<u8>>, Option<Vec<u8>>) = (row.get(8)?, row.get(9)?);
-        let complete = size.0.is_some() && size.1.is_some() && png.is_some() && thumb.is_some();
-        if kind == EntryKind::Image && !complete {
-            return Err(StoreError::DamagedBackup);
-        }
+        let entry = BackupEntry::read(rows.next()?.ok_or(StoreError::DamagedBackup)?)?;
         self.db.execute(
-            "INSERT INTO entries (kind, text, label, pinned, hash, created_at, used_at, width, height, png, thumb, html)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO entries
+             (kind, text, label, pinned, hash, created_at, used_at, width, height, png, thumb, html, restored)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
             params![
-                kind.code(),
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?.as_deref().and_then(clean_label),
-                row.get::<_, bool>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, i64>(5)?,
+                entry.kind.code(),
+                entry.text,
+                entry.label.as_deref().and_then(clean_label),
+                entry.pinned,
+                entry.hash,
+                entry.created_at,
                 used_at,
-                size.0,
-                size.1,
-                png,
-                thumb,
-                row.get::<_, Option<String>>(10)?,
+                entry.size.map(|(width, _)| width),
+                entry.size.map(|(_, height)| height),
+                entry.png,
+                entry.thumb,
+                entry.html,
             ],
         )?;
         Ok(())
@@ -165,6 +157,130 @@ impl Store {
         let sql = "SELECT coalesce(strftime('%Y-%m-%d', ?1, 'unixepoch', 'localtime'), '')";
         Ok(self.db.query_row(sql, [unix_secs], |row| row.get(0))?)
     }
+}
+
+/// What [`BackupEntry::read`] reads.
+const BACKUP_COLUMNS: &str = "kind, text, label, pinned, hash, created_at, width, height, png, thumb, html";
+
+/// One entry of a backup with everything it holds.
+struct BackupEntry {
+    kind: EntryKind,
+    text: String,
+    label: Option<String>,
+    pinned: bool,
+    hash: [u8; 32],
+    created_at: i64,
+    size: Option<(u32, u32)>,
+    png: Option<Vec<u8>>,
+    thumb: Option<Vec<u8>>,
+    html: Option<String>,
+}
+
+impl BackupEntry {
+    fn read(row: &Row<'_>) -> Result<BackupEntry> {
+        let (width, height): (Option<u32>, Option<u32>) = (row.get(6)?, row.get(7)?);
+        Ok(BackupEntry {
+            kind: EntryKind::from_code(row.get(0)?).ok_or(StoreError::DamagedBackup)?,
+            text: row.get(1)?,
+            label: row.get(2)?,
+            pinned: row.get(3)?,
+            hash: row.get(4)?,
+            created_at: row.get(5)?,
+            size: width.zip(height),
+            png: row.get(8)?,
+            thumb: row.get(9)?,
+            html: row.get(10)?,
+        })
+    }
+
+    /// Whether the content is what the hash stands for. Otherwise copying the
+    /// real content later would only bring back this entry.
+    ///
+    /// Whether a text is a colour is not compared: that may depend on the
+    /// version that copied it.
+    fn matches_hash(self) -> bool {
+        if self.kind != EntryKind::Image {
+            let is_text = self.png.is_none() && self.thumb.is_none() && self.size.is_none();
+            return is_text && Captured::Text(self.text).content_hash() == self.hash;
+        }
+        let decode = |png: Option<Vec<u8>>| Some(image::load_from_memory_with_format(&png?, ImageFormat::Png).ok()?.to_rgba8());
+        let (Some(image), Some(_), Some(size)) = (decode(self.png), decode(self.thumb), self.size) else { return false };
+        let (width, height) = image.dimensions();
+        let content = Captured::Image(RgbaImage { width, height, rgba: image.into_raw() });
+        size == (width, height) && self.text.is_empty() && content.content_hash() == self.hash
+    }
+}
+
+/// Reads every entry as a restore would, so that a bad file is refused before
+/// anything is said about it.
+fn check_entries(db: &Connection) -> Result<()> {
+    let damaged = |e: rusqlite::Error| match e.sqlite_error_code() {
+        Some(ErrorCode::SystemIoFailure) => e.into(),
+        _ => StoreError::DamagedBackup,
+    };
+    let mut statement = db.prepare(&format!("SELECT {BACKUP_COLUMNS}, id, used_at FROM entries")).map_err(damaged)?;
+    let mut rows = statement.query([]).map_err(damaged)?;
+    let mut hashes = HashSet::new();
+    while let Some(row) = rows.next().map_err(damaged)? {
+        row.get::<_, i64>(11).and(row.get::<_, i64>(12)).map_err(damaged)?;
+        let entry = BackupEntry::read(row).map_err(|e| match e {
+            StoreError::Sqlite(e) => damaged(e),
+            e => e,
+        })?;
+        if !hashes.insert(entry.hash) || !entry.matches_hash() {
+            return Err(StoreError::DamagedBackup);
+        }
+    }
+    Ok(())
+}
+
+/// A checksum of every value in every table, except the checksum itself. Finds
+/// damage where nothing else would, such as in a label or a setting.
+fn checksum(db: &Connection) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
+    let tables = tables.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    for table in tables {
+        let but_itself = if table == "backup" { "WHERE key <> 'checksum'" } else { "" };
+        let sql = format!("SELECT * FROM \"{}\" {but_itself} ORDER BY 1, 2", table.replace('"', "\"\""));
+        let mut statement = db.prepare(&sql)?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        let mut add = |tag: u8, bytes: &[u8]| {
+            hasher.update(&[tag]);
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        add(0, table.as_bytes());
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                match row.get_ref(column)? {
+                    ValueRef::Null => add(1, &[]),
+                    ValueRef::Integer(value) => add(2, &value.to_le_bytes()),
+                    ValueRef::Real(value) => add(3, &value.to_le_bytes()),
+                    ValueRef::Text(value) => add(4, value),
+                    ValueRef::Blob(value) => add(5, value),
+                }
+            }
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Lets `write` fill a new file beside `path` and then puts it in the place of
+/// `path`, so a failure leaves the file that was there.
+pub fn replace_file<T>(path: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(format!(".{}.part", std::process::id()));
+    let part = PathBuf::from(part);
+    let written = write(&part).and_then(|value| {
+        std::fs::rename(&part, path)?;
+        Ok(value)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
 }
 
 /// The label as [`Store::set_label`] keeps it.
@@ -337,23 +453,100 @@ mod tests {
         assert!(matches!(open(), StoreError::NewerBackup));
     }
 
+    /// Changes a backup as another program could, checksum included.
+    fn forge(path: &std::path::Path, sql: &str) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(sql).unwrap();
+        let checksum = super::checksum(&db).unwrap();
+        db.execute("UPDATE backup SET value = ?1 WHERE key = 'checksum'", [checksum]).unwrap();
+    }
+
     #[test]
-    fn a_damaged_backup_changes_nothing() {
+    fn entries_that_do_not_hold_what_their_hash_says_are_refused() {
+        let folder = Folder::new("backup-forged");
+        let path = folder.0.join("a.clipcraft");
+        for sql in [
+            "UPDATE entries SET text = 'Xin chao' WHERE text = 'Xin chào'",
+            "UPDATE entries SET png = x'01020304' WHERE kind = 2",
+            "UPDATE entries SET png = NULL WHERE kind = 2",
+            "UPDATE entries SET thumb = x'01' WHERE kind = 2",
+            "UPDATE entries SET width = 3 WHERE kind = 2",
+            "UPDATE entries SET width = -1 WHERE kind = 2",
+            "UPDATE entries SET kind = 0 WHERE kind = 2",
+            "UPDATE entries SET kind = 9 WHERE kind = 0",
+            "UPDATE entries SET text = CAST(text AS BLOB)",
+            "UPDATE entries SET hash = x'00' WHERE text = 'bold'",
+            "UPDATE entries SET used_at = 'yesterday'",
+            "ALTER TABLE entries DROP COLUMN html",
+            // The same entry twice, which the history itself does not allow.
+            "CREATE TABLE copy AS SELECT * FROM entries; DROP TABLE entries; ALTER TABLE copy RENAME TO entries;
+             INSERT INTO entries SELECT * FROM entries; UPDATE entries SET id = rowid;",
+        ] {
+            filled().back_up(&path, &info()).unwrap();
+            forge(&path, "");
+            assert!(Backup::open(&path).is_ok());
+            forge(&path, sql);
+            assert!(matches!(Backup::open(&path), Err(StoreError::DamagedBackup)), "{sql}");
+        }
+        // Older versions knew fewer ways to write a colour.
+        filled().back_up(&path, &info()).unwrap();
+        forge(&path, "UPDATE entries SET kind = 0 WHERE kind = 1");
+        assert!(Backup::open(&path).is_ok());
+    }
+
+    #[test]
+    fn a_changed_byte_anywhere_is_noticed() {
         let folder = Folder::new("backup-damaged");
         let path = folder.0.join("a.clipcraft");
         filled().back_up(&path, &info()).unwrap();
-        rusqlite::Connection::open(&path).unwrap().execute("UPDATE entries SET png = NULL", []).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for value in ["Đậm", "<b>bold</b>", "win_v = true", "paper", "Xin chào"] {
+            let at = bytes.windows(value.len()).position(|part| part == value.as_bytes()).unwrap();
+            let mut changed = bytes.clone();
+            changed[at + value.len() - 1] ^= 1;
+            std::fs::write(&path, changed).unwrap();
+            assert!(matches!(Backup::open(&path), Err(StoreError::DamagedBackup)), "{value}");
+        }
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(Backup::open(&path).is_err());
+    }
+
+    #[test]
+    fn a_restore_that_fails_half_way_changes_nothing() {
+        let folder = Folder::new("backup-half-way");
+        let path = folder.0.join("a.clipcraft");
+        filled().back_up(&path, &info()).unwrap();
+        let backup = Backup::open(&path).unwrap();
+        // Another program changes the file after it was checked.
+        forge(&path, "UPDATE entries SET kind = 9 WHERE text = '#FF6842'");
         let store = Store::open_in_memory().unwrap();
         store.record(&Captured::Text("mine".into()), NOW).unwrap();
         let before = contents(&store);
-        let result = store.restore(&Backup::open(&path).unwrap(), &Retention::default(), NOW);
-        assert!(matches!(result, Err(StoreError::DamagedBackup)));
+        assert!(matches!(store.restore(&backup, &Retention::default(), NOW), Err(StoreError::DamagedBackup)));
         assert_eq!(contents(&store), before);
+    }
 
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes.truncate(bytes.len() / 2);
-        std::fs::write(&path, bytes).unwrap();
-        assert!(Backup::open(&path).is_err());
+    #[test]
+    fn restored_entries_make_room_before_the_users_own() {
+        let folder = Folder::new("backup-room");
+        let path = folder.0.join("a.clipcraft");
+        let old = Store::open_in_memory().unwrap();
+        for i in 0..4 {
+            old.record(&Captured::Text(format!("old {i}")), NOW - 365 * DAY + i).unwrap();
+        }
+        old.back_up(&path, &info()).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store.record(&Captured::Text("mine".into()), NOW - 20 * DAY).unwrap();
+        let retention = Retention { max_items: 5, ..Retention::default() };
+        assert_eq!(store.restore(&Backup::open(&path).unwrap(), &retention, NOW).unwrap().added, 4);
+        let id = store.list().unwrap().iter().find(|e| e.text == "old 0").unwrap().id;
+        store.touch(id, NOW).unwrap();
+        for i in 0..3 {
+            store.record(&Captured::Text(format!("new {i}")), NOW + 1 + i).unwrap();
+            store.prune(&retention, NOW + 1 + i).unwrap();
+        }
+        let texts: Vec<String> = store.list().unwrap().into_iter().map(|e| e.text).collect();
+        assert_eq!(texts, ["new 2", "new 1", "new 0", "old 0", "mine"], "a restored one that was used counts as the user's");
     }
 
     #[test]

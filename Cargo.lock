@@ -369,6 +369,7 @@ dependencies = [
 name = "clipcraft-storage"
 version = "0.3.0"
 dependencies = [
+ "blake3",
  "clipcraft-core",
  "image",
  "rusqlite",

@@ -144,7 +144,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The actions that fit what the entry holds.
+    /// The actions that fit what the entry holds. Tries each of them, which
+    /// takes a while for long JSON.
     pub fn actions(&self) -> impl Iterator<Item = TextAction> {
         let text = (self.kind == EntryKind::Text).then_some(self.text.as_str());
         TextAction::ALL.into_iter().filter(move |action| text.is_some_and(|text| action.fits(text)))

@@ -62,6 +62,8 @@ pub enum AppEvent {
     /// How many entries were backed up to which file, or why not; `None` if the
     /// user chose no file.
     BackedUp(Option<Result<(usize, PathBuf), String>>),
+    /// A backup was chosen and is being checked, which can take a while.
+    CheckingBackup,
     /// The backup to restore, once the user agrees.
     BackupChosen(Option<Result<Box<Backup>, String>>),
     /// Where an image was saved, or why not.
@@ -628,6 +630,7 @@ impl ClipCraft {
             AppEvent::TogglePause => self.set_paused(!self.clipboard.is_paused()),
             AppEvent::SetTheme(theme) => self.set_theme(ctx, theme),
             AppEvent::BackedUp(result) => self.backed_up(ctx, result),
+            AppEvent::CheckingBackup => self.panel.set_notice("Checking the backup…".into()),
             AppEvent::BackupChosen(result) => self.backup_chosen(ctx, result),
             AppEvent::ImageSaved(result) => self.image_saved(ctx, result),
             AppEvent::Quit => {

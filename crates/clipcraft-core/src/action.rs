@@ -84,7 +84,8 @@ fn without_tracking(link: &str) -> Option<String> {
     }
     let (before, fragment) = link.find('#').map_or((link, ""), |at| link.split_at(at));
     let Some((page, query)) = before.split_once('?') else { return Some(link.to_owned()) };
-    let host = address(page).split('/').next().unwrap_or_default().to_ascii_lowercase();
+    let authority = address(page).split('/').next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default().to_ascii_lowercase();
     let has_share_id =
         SHARE_ID_SITES.iter().any(|site| host.strip_suffix(site).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')));
     let tracks = |parameter: &&str| {
@@ -111,10 +112,17 @@ fn markdown_link(link: &str) -> Option<String> {
     Some(format!("[{}]({scheme}{})", escape(shown, r"\`*_[]<>~"), escape(link, r"\()<>")))
 }
 
+/// Escapes the `special` characters, and each `&` that Markdown would read as
+/// the start of a character reference such as `&amp;`.
 fn escape(text: &str, special: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if special.contains(c) {
+    for (at, c) in text.char_indices() {
+        let is_reference = || {
+            let name = text[at + 1..].split(';').next().unwrap_or_default();
+            let ends = text[at + 1..].len() > name.len();
+            ends && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '#')
+        };
+        if special.contains(c) || (c == '&' && is_reference()) {
             escaped.push('\\');
         }
         escaped.push(c);
@@ -189,6 +197,8 @@ mod tests {
             ("https://a.com/?q=a%20b&&x&mc_eid=1", "https://a.com/?q=a%20b&&x"),
             ("a.com/p?utm_id=1&b=2", "a.com/p?b=2"),
             (" https://youtu.be/abc?si=who&t=42 ", "https://youtu.be/abc?t=42"),
+            ("https://www.youtube.com:443/watch?v=1&si=who", "https://www.youtube.com:443/watch?v=1"),
+            ("https://user@youtu.be/a?si=1", "https://user@youtu.be/a"),
             ("https://open.spotify.com/track/1?si=who", "https://open.spotify.com/track/1"),
         ] {
             assert_eq!(clean(link).as_deref(), Some(wanted), "{link}");
@@ -217,6 +227,8 @@ mod tests {
             ("https://egui.rs/", "[egui.rs](https://egui.rs/)"),
             ("github.com/a/b_c", r"[github.com/a/b\_c](https://github.com/a/b_c)"),
             ("https://en.wikipedia.org/wiki/Rust_(film)", r"[en.wikipedia.org/wiki/Rust\_(film)](https://en.wikipedia.org/wiki/Rust_\(film\))"),
+            ("https://a.com/?a=1&b=2", "[a.com/?a=1&b=2](https://a.com/?a=1&b=2)"),
+            ("https://a.com/?a=1&amp;b=2", r"[a.com/?a=1\&amp;b=2](https://a.com/?a=1\&amp;b=2)"),
             ("HTTP://a.com/[x]", r"[a.com/\[x\]](HTTP://a.com/[x])"),
         ] {
             assert_eq!(TextAction::MarkdownLink.apply(link).as_deref(), Some(wanted));

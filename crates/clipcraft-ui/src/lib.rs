@@ -1152,6 +1152,21 @@ pub(crate) struct EntryMenu<'m> {
     pub stack: &'m PasteStack,
 }
 
+/// The actions for the entry's text, worked out once rather than in each frame
+/// that shows the menu.
+fn fitting_actions(ui: &Ui, entry: &Entry) -> Vec<TextAction> {
+    // An id can come back after its entry is deleted, but not with these.
+    let wanted = (entry.id, entry.created_at, entry.text.len());
+    let place = egui::Id::unique("fitting-actions");
+    let known = ui.data(|data| data.get_temp::<((i64, i64, usize), Vec<TextAction>)>(place));
+    if let Some((_, actions)) = known.filter(|(of, _)| *of == wanted) {
+        return actions;
+    }
+    let actions: Vec<TextAction> = entry.actions().collect();
+    ui.data_mut(|data| data.insert_temp(place, (wanted, actions.clone())));
+    actions
+}
+
 pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
     ui.set_min_width(170.0);
     // Tight rows, so the longest menu still fits the lowest window (Shelf).
@@ -1169,7 +1184,7 @@ pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
             }
         }
     }
-    for action in entry.actions() {
+    for action in fitting_actions(ui, entry) {
         if ui.button(action.title()).clicked() {
             menu.actions.push(PanelAction::PasteChanged(entry.id, action));
         }

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::thread;
 
-use clipcraft_storage::{Backup, BackupInfo, Store};
+use clipcraft_storage::{Backup, BackupInfo, Store, replace_file};
 use eframe::egui::{self, ViewportCommand};
 
 use crate::{AppEvent, ClipCraft, HISTORY_FILE, now};
@@ -74,10 +74,13 @@ impl ClipCraft {
                 FileRequest::SaveImage { id, .. } => AppEvent::ImageSaved(path.map(|path| {
                     let png = Store::open(&history).and_then(|store| store.image_png(id)).map_err(|e| e.to_string())?;
                     let png = png.ok_or("it is no longer in the history")?;
-                    std::fs::write(&path, png).map_err(|e| e.to_string())?;
+                    replace_file(&path, |part| Ok(std::fs::write(part, png)?)).map_err(|e| e.to_string())?;
                     Ok(path)
                 })),
                 FileRequest::OpenBackup => {
+                    if path.is_some() {
+                        sender.send(AppEvent::CheckingBackup);
+                    }
                     AppEvent::BackupChosen(path.map(|path| Backup::open(&path).map(Box::new).map_err(|e| e.to_string())))
                 }
             });

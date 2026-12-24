@@ -11,7 +11,7 @@ use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage as Buffer};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use backup::{Backup, BackupInfo};
+pub use backup::{Backup, BackupInfo, replace_file};
 
 /// Longest side of a stored thumbnail, in pixels.
 pub const THUMBNAIL_SIZE: u32 = 400;
@@ -58,13 +58,15 @@ CREATE TABLE IF NOT EXISTS entries (
     height INTEGER,
     png BLOB,
     thumb BLOB,
-    html TEXT
+    html TEXT,
+    restored INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS entries_used_at ON entries (used_at DESC);
 ";
 
-/// Version 2 added the `html` column for formatted text.
-const SCHEMA_VERSION: i64 = 2;
+/// Version 2 added the `html` column for formatted text, version 3 the
+/// `restored` column for entries a restore added that were not used since.
+const SCHEMA_VERSION: i64 = 3;
 
 const ENTRY_COLUMNS: &str =
     "id, kind, text, label, pinned, created_at, used_at, width, height, length(png), html IS NOT NULL";
@@ -167,7 +169,7 @@ impl Store {
     }
 
     pub fn touch(&self, id: i64, now: i64) -> Result<()> {
-        self.db.execute("UPDATE entries SET used_at = ?2 WHERE id = ?1", params![id, now])?;
+        self.db.execute("UPDATE entries SET used_at = ?2, restored = 0 WHERE id = ?1", params![id, now])?;
         Ok(())
     }
 
@@ -198,12 +200,13 @@ impl Store {
     /// Applies the retention limits; returns how many entries went.
     pub fn prune(&self, retention: &Retention, now: i64) -> Result<usize> {
         let mut statement =
-            self.db.prepare("SELECT id, pinned, used_at, coalesce(length(png), 0) FROM entries")?;
+            self.db.prepare("SELECT id, pinned, used_at, coalesce(length(png), 0), restored FROM entries")?;
         let candidates = statement
             .query_map([], |row| {
                 Ok(PruneCandidate {
                     id: row.get(0)?,
                     pinned: row.get(1)?,
+                    restored: row.get(4)?,
                     used_at: row.get(2)?,
                     image_bytes: row.get::<_, i64>(3)?.max(0).unsigned_abs(),
                 })
@@ -223,9 +226,11 @@ type ContentRow = (i64, String, Option<Vec<u8>>, Option<String>);
 /// Brings a history file from an older ClipCraft up to [`SCHEMA_VERSION`]
 /// without touching its entries.
 fn migrate(db: &Connection) -> Result<()> {
-    let has_html = db.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'html'")?.exists([])?;
-    if !has_html {
-        db.execute_batch("ALTER TABLE entries ADD COLUMN html TEXT")?;
+    for (column, definition) in [("html", "TEXT"), ("restored", "INTEGER NOT NULL DEFAULT 0")] {
+        let exists = db.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = ?1")?.exists([column])?;
+        if !exists {
+            db.execute_batch(&format!("ALTER TABLE entries ADD COLUMN {column} {definition}"))?;
+        }
     }
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -436,7 +441,7 @@ mod tests {
         let entry = &store.list().unwrap()[0];
         assert_eq!((entry.text.as_str(), entry.label.as_deref(), entry.pinned, entry.rich), ("old", Some("Old label"), true, false));
         let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, super::SCHEMA_VERSION);
         drop(store);
         assert!(Store::open(&path).is_ok(), "migrating twice is harmless");
         std::fs::remove_dir_all(&dir).unwrap();

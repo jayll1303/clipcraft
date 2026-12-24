@@ -279,12 +279,14 @@ until you choose **Restore**; `Esc` cancels.
 - **Limits.** Pinned entries always come back. Others come back, newest first,
   while the history has room for them; the rest are left out, and the page says
   how many. Entries last used more than 15 days ago count as used 15 days ago, so
-  they are not removed at once for being old.
+  they are not removed at once for being old. When the history fills up later,
+  restored entries you have not used since go before your own.
 - **Settings.** All are replaced by the backup's, except the window's size. A
   shortcut that another app has keeps its previous keys, and ClipCraft says so.
   **Start with Windows** is not in the backup: Windows keeps it for each computer.
 - **Refused.** Files that are not backups, are damaged or come from a newer
-  ClipCraft are refused, and nothing changes.
+  ClipCraft are refused, and nothing changes. Every entry is checked first, which
+  takes a while with many images.
 
 ## Privacy
 
