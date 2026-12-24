@@ -13,7 +13,7 @@ mod widgets;
 
 use std::collections::HashSet;
 
-use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, Shortcut, ShortcutAction, StartupState, Tab, filter_entries};
+use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, Shortcut, ShortcutAction, StartupState, Tab, TextAction, filter_entries};
 use egui::{
     Align, Button, Color32, CornerRadius, CursorIcon, Event, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -42,6 +42,10 @@ pub enum PanelAction {
     PasteAsText(i64),
     /// Paste a colour written in the given format.
     PasteAsColor(i64, ColorFormat),
+    /// Paste a link or JSON changed by the action.
+    PasteChanged(i64, TextAction),
+    /// Choose a file and save an image to it.
+    SaveImage(i64),
     /// Add the entry to the paste stack, or take it out.
     ToggleQueued(i64),
     /// Paste the paste stack's next entry.
@@ -1165,6 +1169,14 @@ pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
             }
         }
     }
+    for action in entry.actions() {
+        if ui.button(action.title()).clicked() {
+            menu.actions.push(PanelAction::PasteChanged(entry.id, action));
+        }
+    }
+    if entry.image.is_some() && ui.button("Save as PNG…").clicked() {
+        menu.actions.push(PanelAction::SaveImage(entry.id));
+    }
     let queue = if menu.stack.position(entry.id).is_some() { "Remove from stack" } else { "Add to stack" };
     if ui.add(Button::new(queue).shortcut_text(STACK_KEY)).clicked() {
         menu.actions.push(PanelAction::ToggleQueued(entry.id));
@@ -1573,6 +1585,39 @@ mod tests {
         let menu = Headless::new(ThemeId::default(), entry("hello")).open_menu("hello");
         find(&menu, "Paste");
         assert!(!menu.iter().any(|(text, _)| text.starts_with("Paste as")));
+    }
+
+    #[test]
+    fn every_theme_offers_the_actions_that_fit_the_entry() {
+        use clipcraft_core::{EntryKind, ImageMeta, TextAction};
+
+        let changed = |action: TextAction| (action.title(), PanelAction::PasteChanged(7, action));
+        let image = ImageMeta { width: 8, height: 6, bytes: 9 };
+        for (entry, wanted) in [
+            (entry("https://a.com/?utm_source=x"), vec![changed(TextAction::CleanLink), changed(TextAction::MarkdownLink)]),
+            (entry("https://a.com/"), vec![changed(TextAction::MarkdownLink)]),
+            (entry("[1, 2]"), vec![changed(TextAction::FormatJson), changed(TextAction::MinifyJson)]),
+            (Entry { kind: EntryKind::Image, image: Some(image), ..entry("") }, vec![("Save as PNG…", PanelAction::SaveImage(7))]),
+            (entry("hello"), vec![]),
+        ] {
+            // Every optional row of the menu shows, so it is at its tallest.
+            let entry = Entry { label: Some("Brand".into()), rich: entry.image.is_none(), ..entry };
+            for theme in ThemeId::ALL {
+                let mut headless = Headless::new(theme, entry.clone());
+                // Cards show no title over an image.
+                let menu = headless.open_menu("Alt 1");
+                assert!(headless.screen.contains_rect(find(&menu, "Delete")), "{theme:?}: Delete is cut off");
+                let all = TextAction::ALL.map(TextAction::title).into_iter().chain(["Save as PNG…"]);
+                let shown: Vec<_> = all.filter(|title| menu.iter().any(|(text, _)| text == title)).collect();
+                assert_eq!(shown, wanted.iter().map(|(title, _)| *title).collect::<Vec<_>>(), "{theme:?}");
+                for (title, action) in &wanted {
+                    let mut headless = Headless::new(theme, entry.clone());
+                    let menu = headless.open_menu("Alt 1");
+                    let (actions, _) = headless.click(find(&menu, title).center(), PointerButton::Primary);
+                    assert_eq!(actions.as_slice(), std::slice::from_ref(action), "{theme:?}");
+                }
+            }
+        }
     }
 
     #[test]

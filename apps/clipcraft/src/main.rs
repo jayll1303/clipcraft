@@ -64,6 +64,8 @@ pub enum AppEvent {
     BackedUp(Option<Result<(usize, PathBuf), String>>),
     /// The backup to restore, once the user agrees.
     BackupChosen(Option<Result<Box<Backup>, String>>),
+    /// Where an image was saved, or why not.
+    ImageSaved(Option<Result<PathBuf, String>>),
     Quit,
 }
 
@@ -627,6 +629,7 @@ impl ClipCraft {
             AppEvent::SetTheme(theme) => self.set_theme(ctx, theme),
             AppEvent::BackedUp(result) => self.backed_up(ctx, result),
             AppEvent::BackupChosen(result) => self.backup_chosen(ctx, result),
+            AppEvent::ImageSaved(result) => self.image_saved(ctx, result),
             AppEvent::Quit => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -646,6 +649,14 @@ impl ClipCraft {
             }
             PanelAction::PasteAsColor(id, format) => {
                 self.pending_paste = Some((id, PasteAs::Color(format)));
+                Ok(())
+            }
+            PanelAction::PasteChanged(id, action) => {
+                self.pending_paste = Some((id, PasteAs::Changed(action)));
+                Ok(())
+            }
+            PanelAction::SaveImage(id) => {
+                self.ask_to_save_image(id);
                 Ok(())
             }
             PanelAction::SetSettings(settings) => {
@@ -874,7 +885,7 @@ impl eframe::App for ClipCraft {
 pub(crate) mod tests {
     use std::sync::mpsc::channel;
 
-    use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Shortcut, ShortcutAction, Tab};
+    use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Shortcut, ShortcutAction, Tab, TextAction};
     use clipcraft_platform::{Startup, SystemClipboard};
     use clipcraft_storage::Store;
     use clipcraft_ui::{PanelAction, ThemeId};
@@ -973,6 +984,7 @@ pub(crate) mod tests {
             (PanelAction::Paste(id), PasteAs::Original),
             (PanelAction::PasteAsText(id), PasteAs::PlainText),
             (PanelAction::PasteAsColor(id, ColorFormat::Hsl), PasteAs::Color(ColorFormat::Hsl)),
+            (PanelAction::PasteChanged(id, TextAction::CleanLink), PasteAs::Changed(TextAction::CleanLink)),
         ] {
             app.handle_action(&ctx, action);
             assert_eq!(app.pending_paste, Some((id, paste_as)));

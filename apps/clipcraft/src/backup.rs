@@ -1,62 +1,21 @@
 //! Backing up to a file the user chooses, and restoring one after showing what
 //! it changes.
 
-use std::thread;
-
 use clipcraft_core::Settings;
-use clipcraft_storage::{Backup, BackupInfo, Store};
+use clipcraft_storage::Backup;
 use clipcraft_ui::{RestorePreview, ThemeId, settings_changes};
-use eframe::egui::{self, ViewportCommand};
+use eframe::egui;
 
 use crate::files::FileRequest;
-use crate::{AppEvent, ClipCraft, HISTORY_FILE, now};
+use crate::{ClipCraft, now};
 
 /// Ends the name of a backup file.
 pub const EXTENSION: &str = "clipcraft";
 
 impl ClipCraft {
-    /// Asks for a file and does the slow part, all on another thread; the
-    /// result arrives as an event. One request at a time.
-    pub(crate) fn ask_for_file(&mut self, request: FileRequest, frame: &eframe::Frame) {
-        if self.choosing_file {
-            return;
-        }
-        self.choosing_file = true;
-        let answer = (self.ask_for_file)(&request, frame);
-        let sender = self.sender.clone();
-        let history = self.dir.join(HISTORY_FILE);
-        let settings = self.panel.settings().to_text();
-        let theme = self.panel.theme().slug().to_owned();
-        thread::spawn(move || {
-            let path = answer();
-            sender.send(match request {
-                FileRequest::SaveBackup(_) => AppEvent::BackedUp(path.map(|path| {
-                    let info =
-                        BackupInfo { made_at: now(), app_version: env!("CARGO_PKG_VERSION").into(), settings, theme };
-                    // A connection of its own: the app keeps using the history.
-                    let count = Store::open(&history).and_then(|store| store.back_up(&path, &info));
-                    count.map(|count| (count, path)).map_err(|e| e.to_string())
-                })),
-                FileRequest::OpenBackup => {
-                    AppEvent::BackupChosen(path.map(|path| Backup::open(&path).map(Box::new).map_err(|e| e.to_string())))
-                }
-            });
-        });
-    }
-
     pub(crate) fn suggested_backup(&self) -> FileRequest {
         let date = self.store.local_date(now()).unwrap_or_default();
         FileRequest::SaveBackup(format!("ClipCraft {date}.{EXTENSION}"))
-    }
-
-    /// The file dialog is gone and its work done: shows the window again.
-    fn file_chosen(&mut self, ctx: &egui::Context) {
-        self.choosing_file = false;
-        if self.visible {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-        } else {
-            self.show(ctx, self.panel.tab());
-        }
     }
 
     pub(crate) fn backed_up(&mut self, ctx: &egui::Context, result: Option<Result<(usize, std::path::PathBuf), String>>) {
@@ -133,7 +92,7 @@ impl ClipCraft {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::channel;
     use std::time::Duration;
@@ -150,7 +109,7 @@ mod tests {
 
     /// Does what the menu item asks for, with `answer` in the place of the
     /// user choosing a file, until the result is shown.
-    fn choose(app: &mut ClipCraft, ctx: &Context, action: PanelAction, answer: Option<&Path>) {
+    pub(crate) fn choose(app: &mut ClipCraft, ctx: &Context, action: PanelAction, answer: Option<&Path>) {
         // Applies a changed content size, as the next frame of a window does.
         ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
         let (sender, receiver) = channel();
