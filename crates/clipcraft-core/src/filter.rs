@@ -8,18 +8,21 @@ pub enum Tab {
     #[default]
     All,
     Pinned,
+    /// The entries of one collection, which the caller chooses.
+    Collection,
     Images,
     Colors,
     Text,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::All, Tab::Pinned, Tab::Images, Tab::Colors, Tab::Text];
+    pub const ALL: [Tab; 6] = [Tab::All, Tab::Pinned, Tab::Collection, Tab::Images, Tab::Colors, Tab::Text];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::All => "All",
             Tab::Pinned => "Pinned",
+            Tab::Collection => "Collections",
             Tab::Images => "Images",
             Tab::Colors => "Colors",
             Tab::Text => "Text",
@@ -33,7 +36,7 @@ impl Tab {
 
     pub fn accepts(self, entry: &Entry) -> bool {
         match self {
-            Tab::All => true,
+            Tab::All | Tab::Collection => true,
             Tab::Pinned => entry.pinned,
             Tab::Images => entry.kind == EntryKind::Image,
             Tab::Colors => entry.kind == EntryKind::Color,
@@ -42,12 +45,12 @@ impl Tab {
     }
 }
 
-/// The entries the tab and query show, in history order. Every
+/// The entries the tab and query show, in their given order. Every
 /// whitespace-separated word of the query must occur in the entry.
-pub fn filter_entries<'a>(entries: &'a [Entry], tab: Tab, query: &str) -> Vec<&'a Entry> {
+pub fn filter_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>, tab: Tab, query: &str) -> Vec<&'a Entry> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     entries
-        .iter()
+        .into_iter()
         .filter(|entry| tab.accepts(entry))
         .filter(|entry| {
             if words.is_empty() {

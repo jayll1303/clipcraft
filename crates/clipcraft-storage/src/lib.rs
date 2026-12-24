@@ -2,6 +2,7 @@
 //! images (as PNG plus a small thumbnail), deduplicated by content hash.
 
 mod backup;
+mod collections;
 
 use std::io::Cursor;
 use std::path::Path;
@@ -36,6 +37,10 @@ pub enum StoreError {
     NewerBackup,
     #[error("this backup is damaged")]
     DamagedBackup,
+    #[error("a collection needs a name")]
+    NoName,
+    #[error("you already have a collection with this name")]
+    NameTaken,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -62,11 +67,27 @@ CREATE TABLE IF NOT EXISTS entries (
     restored INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS entries_used_at ON entries (used_at DESC);
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collection_entries (
+    collection_id INTEGER NOT NULL REFERENCES collections (id) ON DELETE CASCADE,
+    entry_id INTEGER NOT NULL REFERENCES entries (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, entry_id)
+);
+CREATE INDEX IF NOT EXISTS collection_entries_entry ON collection_entries (entry_id);
 ";
 
 /// Version 2 added the `html` column for formatted text, version 3 the
-/// `restored` column for entries a restore added that were not used since.
-const SCHEMA_VERSION: i64 = 3;
+/// `restored` column for entries a restore added that were not used since,
+/// version 4 the collections.
+const SCHEMA_VERSION: i64 = 4;
+
+/// Holds for entries that no limit applies to.
+const KEPT: &str = "(pinned OR id IN (SELECT entry_id FROM collection_entries))";
 
 const ENTRY_COLUMNS: &str =
     "id, kind, text, label, pinned, created_at, used_at, width, height, length(png), html IS NOT NULL";
@@ -83,6 +104,8 @@ impl Store {
     }
 
     fn init(db: Connection) -> Result<Store> {
+        // Deleting an entry or a collection also deletes what refers to it.
+        db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
         migrate(&db)?;
         Ok(Store { db })
@@ -182,7 +205,7 @@ impl Store {
     /// than [`clipcraft_core::MAX_LABEL_CHARS`] are cut. The copied content
     /// itself never changes.
     pub fn set_label(&self, id: i64, label: Option<&str>) -> Result<()> {
-        let label = label.map(|l| limit_label(l.trim()).trim_end()).filter(|l| !l.is_empty());
+        let label = label.and_then(clean_label);
         self.db.execute("UPDATE entries SET label = ?2 WHERE id = ?1", params![id, label])?;
         Ok(())
     }
@@ -192,20 +215,21 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes every unpinned entry; returns how many went.
+    /// Deletes every entry that is neither pinned nor in a collection; returns
+    /// how many went.
     pub fn clear_unpinned(&self) -> Result<usize> {
-        Ok(self.db.execute("DELETE FROM entries WHERE pinned = 0", [])?)
+        Ok(self.db.execute(&format!("DELETE FROM entries WHERE NOT {KEPT}"), [])?)
     }
 
     /// Applies the retention limits; returns how many entries went.
     pub fn prune(&self, retention: &Retention, now: i64) -> Result<usize> {
-        let mut statement =
-            self.db.prepare("SELECT id, pinned, used_at, coalesce(length(png), 0), restored FROM entries")?;
+        let sql = format!("SELECT id, {KEPT}, used_at, coalesce(length(png), 0), restored FROM entries");
+        let mut statement = self.db.prepare(&sql)?;
         let candidates = statement
             .query_map([], |row| {
                 Ok(PruneCandidate {
                     id: row.get(0)?,
-                    pinned: row.get(1)?,
+                    kept: row.get(1)?,
                     restored: row.get(4)?,
                     used_at: row.get(2)?,
                     image_bytes: row.get::<_, i64>(3)?.max(0).unsigned_abs(),
@@ -218,6 +242,12 @@ impl Store {
         }
         Ok(doomed.len())
     }
+}
+
+/// A label or name without space around it, cut to the longest kept; `None` if
+/// nothing is left.
+fn clean_label(label: &str) -> Option<&str> {
+    Some(limit_label(label.trim()).trim_end()).filter(|label| !label.is_empty())
 }
 
 /// Kind, text, PNG and HTML of one entry.

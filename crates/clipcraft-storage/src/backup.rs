@@ -5,12 +5,16 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use clipcraft_core::{Captured, EntryKind, EntryState, RestoreChange, RestorePlan, RestoreSummary, Retention, RgbaImage, limit_label, plan_restore};
+use clipcraft_core::{
+    Captured, Collection, CollectionState, EntryKind, EntryState, HistoryState, RestoreChange, RestorePlan, RestoreSummary, Retention,
+    RgbaImage, plan_restore,
+};
 use image::ImageFormat;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
 
-use crate::{Result, SCHEMA_VERSION, Store, StoreError};
+use crate::collections::read_collections;
+use crate::{Result, SCHEMA_VERSION, Store, StoreError, clean_label};
 
 /// What a backup holds besides the history.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +70,7 @@ impl Backup {
             return Err(StoreError::DamagedBackup);
         }
         check_entries(&db)?;
+        check_collections(&db)?;
         Ok(Backup { db, path: path.to_owned(), info })
     }
 }
@@ -105,7 +110,7 @@ impl Store {
 
     /// What [`Store::restore`] would do now. Changes nothing.
     pub fn plan_restore(&self, backup: &Backup, retention: &Retention, now: i64) -> Result<RestorePlan> {
-        Ok(plan_restore(&states(&self.db)?, &states(&backup.db)?, retention, now))
+        Ok(plan_restore(&state(&self.db)?, &state(&backup.db)?, retention, now))
     }
 
     /// Adds what the backup holds to the history, all of it or, on an error,
@@ -119,6 +124,15 @@ impl Store {
                 RestoreChange::Update { id, pinned, label } => {
                     self.set_pinned(*id, *pinned)?;
                     self.set_label(*id, label.as_deref())?;
+                }
+                RestoreChange::AddCollection { name } => {
+                    self.create_collection(name, now)?;
+                }
+                RestoreChange::Collect { collection, hash } => {
+                    let entry = self.db.query_row("SELECT id FROM entries WHERE hash = ?1", [&hash[..]], |row| row.get(0))?;
+                    let sql = "SELECT id FROM collections WHERE name = ?1";
+                    let collection = self.db.query_row(sql, [collection], |row| row.get(0))?;
+                    self.set_collected(collection, entry, true)?;
                 }
             }
         }
@@ -214,10 +228,6 @@ impl BackupEntry {
 /// Reads every entry as a restore would, so that a bad file is refused before
 /// anything is said about it.
 fn check_entries(db: &Connection) -> Result<()> {
-    let damaged = |e: rusqlite::Error| match e.sqlite_error_code() {
-        Some(ErrorCode::SystemIoFailure) => e.into(),
-        _ => StoreError::DamagedBackup,
-    };
     let mut statement = db.prepare(&format!("SELECT {BACKUP_COLUMNS}, id, used_at FROM entries")).map_err(damaged)?;
     let mut rows = statement.query([]).map_err(damaged)?;
     let mut hashes = HashSet::new();
@@ -283,12 +293,37 @@ pub fn replace_file<T>(path: &Path, write: impl FnOnce(&Path) -> Result<T>) -> R
     written
 }
 
-/// The label as [`Store::set_label`] keeps it.
-fn clean_label(label: &str) -> Option<&str> {
-    Some(limit_label(label.trim()).trim_end()).filter(|label| !label.is_empty())
+/// The collections of a history or a backup. Backups from before there were
+/// collections have no table for them.
+fn collections_in(db: &Connection) -> Result<Vec<Collection>> {
+    let exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'collections'")?.exists([])?;
+    if exists { read_collections(db) } else { Ok(Vec::new()) }
 }
 
-fn states(db: &Connection) -> Result<Vec<EntryState>> {
+/// Refuses names that the history would not take.
+fn check_collections(db: &Connection) -> Result<()> {
+    let collections = collections_in(db).map_err(|e| match e {
+        StoreError::Sqlite(e) => damaged(e),
+        e => e,
+    })?;
+    let mut names = HashSet::new();
+    let fits = |name: &str| clean_label(name) == Some(name);
+    if collections.iter().all(|c| fits(&c.name) && names.insert(c.name.to_ascii_lowercase())) {
+        Ok(())
+    } else {
+        Err(StoreError::DamagedBackup)
+    }
+}
+
+/// Anything SQLite could not read as expected, except when the disk failed.
+fn damaged(e: rusqlite::Error) -> StoreError {
+    match e.sqlite_error_code() {
+        Some(ErrorCode::SystemIoFailure) => e.into(),
+        _ => StoreError::DamagedBackup,
+    }
+}
+
+fn state(db: &Connection) -> Result<HistoryState> {
     let sql = "SELECT id, hash, pinned, label, used_at, coalesce(length(png), 0) FROM entries ORDER BY used_at DESC, id DESC";
     let mut statement = db.prepare(sql)?;
     let rows = statement.query_map([], |row| {
@@ -301,7 +336,10 @@ fn states(db: &Connection) -> Result<Vec<EntryState>> {
             image_bytes: row.get::<_, i64>(5)?.max(0).unsigned_abs(),
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let collections = collections_in(db)?;
+    let collections = collections.into_iter().map(|c| CollectionState { name: c.name, entries: c.entries }).collect();
+    Ok(HistoryState { entries, collections })
 }
 
 #[cfg(test)]
@@ -355,6 +393,9 @@ mod tests {
         store.set_pinned(ids[1], true).unwrap();
         store.set_label(ids[1], Some("Đậm")).unwrap();
         store.set_pinned(ids[3], true).unwrap();
+        let brand = store.create_collection("Brand", NOW).unwrap();
+        store.set_collected(brand, ids[2], true).unwrap();
+        store.set_collected(brand, ids[1], true).unwrap();
         store
     }
 
@@ -362,6 +403,14 @@ mod tests {
     fn contents(store: &Store) -> Vec<(Entry, Option<Captured>, Option<Vec<u8>>)> {
         let entries = store.list().unwrap().into_iter();
         entries.map(|e| (Entry { id: 0, ..e.clone() }, store.content(e.id).unwrap(), store.thumbnail(e.id).unwrap())).collect()
+    }
+
+    /// The collections with the texts of their entries.
+    fn collections(store: &Store) -> Vec<(String, Vec<String>)> {
+        let entries = store.list().unwrap();
+        let text = |id: &i64| entries.iter().find(|e| e.id == *id).unwrap().text.clone();
+        let collections = store.collections().unwrap().into_iter();
+        collections.map(|c| (c.name, c.entries.iter().map(text).collect())).collect()
     }
 
     fn restore(store: &Store, backup: &Backup) -> RestoreSummary {
@@ -383,8 +432,10 @@ mod tests {
         let backup = Backup::open(&path).unwrap();
         assert_eq!(backup.info, info());
         let fresh = Store::open_in_memory().unwrap();
-        assert_eq!(restore(&fresh, &backup), RestoreSummary { added: 4, added_images: 1, ..Default::default() });
+        assert_eq!(restore(&fresh, &backup), RestoreSummary { added: 4, added_images: 1, collections: 1, ..Default::default() });
         assert_eq!(contents(&fresh), contents(&store));
+        assert_eq!(collections(&fresh), [("Brand".to_owned(), vec!["#FF6842".to_owned(), "bold".to_owned()])]);
+        assert_eq!(collections(&fresh), collections(&store));
         assert_eq!(fresh.prune(&Retention::default(), NOW).unwrap(), 0);
 
         assert!(restore(&fresh, &backup).changes_nothing(), "a second time");
@@ -407,7 +458,8 @@ mod tests {
         store.record(&Captured::Text("new".into()), NOW).unwrap();
 
         let summary = restore(&store, &Backup::open(&path).unwrap());
-        assert_eq!(summary, RestoreSummary { added: 1, pinned: 1, labelled: 1, relabelled: 1, ..Default::default() });
+        assert_eq!(summary, RestoreSummary { added: 1, pinned: 1, labelled: 1, relabelled: 1, collected: 1, ..Default::default() });
+        assert_eq!(collections(&store), [("Brand".to_owned(), vec!["bold".to_owned(), "#FF6842".to_owned()])]);
         let entries = store.list().unwrap();
         let shown: Vec<_> = entries.iter().map(|e| (e.text.as_str(), e.label.as_deref(), e.pinned)).collect();
         assert_eq!(shown, [
@@ -456,13 +508,26 @@ mod tests {
     /// Changes a backup as another program could, checksum included.
     fn forge(path: &std::path::Path, sql: &str) {
         let db = rusqlite::Connection::open(path).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
         db.execute_batch(sql).unwrap();
         let checksum = super::checksum(&db).unwrap();
         db.execute("UPDATE backup SET value = ?1 WHERE key = 'checksum'", [checksum]).unwrap();
     }
 
     #[test]
-    fn entries_that_do_not_hold_what_their_hash_says_are_refused() {
+    fn a_backup_from_before_there_were_collections_still_restores() {
+        let folder = Folder::new("backup-version-three");
+        let path = folder.0.join("a.clipcraft");
+        filled().back_up(&path, &info()).unwrap();
+        forge(&path, "DROP TABLE collection_entries; DROP TABLE collections; PRAGMA user_version = 3;");
+        let store = Store::open_in_memory().unwrap();
+        store.create_collection("Mine", NOW).unwrap();
+        assert_eq!(restore(&store, &Backup::open(&path).unwrap()).added, 4);
+        assert_eq!(collections(&store), [("Mine".to_owned(), vec![])]);
+    }
+
+    #[test]
+    fn content_the_history_would_not_hold_is_refused() {
         let folder = Folder::new("backup-forged");
         let path = folder.0.join("a.clipcraft");
         for sql in [
@@ -478,6 +543,11 @@ mod tests {
             "UPDATE entries SET hash = x'00' WHERE text = 'bold'",
             "UPDATE entries SET used_at = 'yesterday'",
             "ALTER TABLE entries DROP COLUMN html",
+             "UPDATE collections SET name = ' '",
+            "UPDATE collections SET name = x'00'",
+            "ALTER TABLE collections RENAME TO other; CREATE TABLE collections AS SELECT * FROM other;
+             INSERT INTO collections SELECT id + 1, upper(name), created_at FROM other;",
+            "DROP TABLE collection_entries",
             // The same entry twice, which the history itself does not allow.
             "CREATE TABLE copy AS SELECT * FROM entries; DROP TABLE entries; ALTER TABLE copy RENAME TO entries;
              INSERT INTO entries SELECT * FROM entries; UPDATE entries SET id = rowid;",

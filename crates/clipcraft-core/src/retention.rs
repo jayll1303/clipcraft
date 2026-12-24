@@ -1,15 +1,17 @@
-//! Which unpinned entries to delete so the history stays within its count,
-//! age and image-size limits. Pinned entries are never removed.
+//! Which entries to delete so the history stays within its count, age and
+//! image-size limits. Pinned entries and those in a collection are never
+//! removed and do not count.
 
 use std::cmp::Reverse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
-    /// Most unpinned entries kept.
+    /// Most entries kept besides pinned ones and those in a collection. The other
+    /// limits leave out the same ones.
     pub max_items: usize,
-    /// Unpinned entries not used for this many seconds are removed.
+    /// Entries not used for this many seconds are removed.
     pub max_age_secs: i64,
-    /// Total PNG bytes of unpinned images kept.
+    /// Total PNG bytes of images kept.
     pub max_image_bytes: u64,
 }
 
@@ -23,7 +25,8 @@ impl Default for Retention {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PruneCandidate {
     pub id: i64,
-    pub pinned: bool,
+    /// Pinned or in a collection.
+    pub kept: bool,
     /// Added by a restore and not used since. Goes before the user's own
     /// entries when there are too many.
     pub restored: bool,
@@ -35,13 +38,13 @@ impl Retention {
     /// Ids to delete. `entries` may be in any order; newer entries win,
     /// after those of the user.
     pub fn select_for_pruning(&self, entries: &[PruneCandidate], now: i64) -> Vec<i64> {
-        let mut unpinned: Vec<&PruneCandidate> = entries.iter().filter(|e| !e.pinned).collect();
-        unpinned.sort_by_key(|e| (e.restored, Reverse(e.used_at), Reverse(e.id)));
+        let mut loose: Vec<&PruneCandidate> = entries.iter().filter(|e| !e.kept).collect();
+        loose.sort_by_key(|e| (e.restored, Reverse(e.used_at), Reverse(e.id)));
 
         let mut kept = 0usize;
         let mut image_bytes = 0u64;
         let mut doomed = Vec::new();
-        for entry in unpinned {
+        for entry in loose {
             let too_old = now - entry.used_at > self.max_age_secs;
             let over_count = kept >= self.max_items;
             let over_bytes = entry.image_bytes > 0 && image_bytes + entry.image_bytes > self.max_image_bytes;
@@ -61,7 +64,7 @@ mod tests {
     use super::{PruneCandidate, Retention};
 
     fn candidate(id: i64, used_at: i64, image_bytes: u64) -> PruneCandidate {
-        PruneCandidate { id, pinned: false, restored: false, used_at, image_bytes }
+        PruneCandidate { id, kept: false, restored: false, used_at, image_bytes }
     }
 
     #[test]
@@ -95,9 +98,9 @@ mod tests {
     }
 
     #[test]
-    fn never_prunes_pinned() {
+    fn never_prunes_what_is_kept() {
         let retention = Retention { max_items: 0, max_age_secs: 0, max_image_bytes: 0 };
-        let pinned = PruneCandidate { pinned: true, ..candidate(1, 0, 500) };
-        assert!(retention.select_for_pruning(&[pinned], 1_000_000).is_empty());
+        let kept = PruneCandidate { kept: true, ..candidate(1, 0, 500) };
+        assert!(retention.select_for_pruning(&[kept], 1_000_000).is_empty());
     }
 }

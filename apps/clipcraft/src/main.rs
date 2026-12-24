@@ -11,6 +11,7 @@
 
 mod app_icon;
 mod backup;
+mod collections;
 mod files;
 mod instance;
 mod shortcuts;
@@ -400,8 +401,10 @@ impl ClipCraft {
     }
 
     fn reload(&mut self) {
-        match self.store.list() {
-            Ok(entries) => {
+        let loaded = self.store.list().and_then(|entries| Ok((entries, self.store.collections()?)));
+        match loaded {
+            Ok((entries, collections)) => {
+                self.panel.set_collections(collections);
                 self.panel.retain_thumbnails(&entries);
                 self.stack.retain(|id| entries.iter().any(|e| e.id == id));
                 self.entries = entries;
@@ -706,6 +709,16 @@ impl ClipCraft {
             PanelAction::SetLabel(id, label) => self.store.set_label(id, Some(&label)),
             PanelAction::Delete(id) => self.store.delete(id),
             PanelAction::ClearUnpinned => self.store.clear_unpinned().map(drop),
+            PanelAction::CreateCollection { name, entry } => self.create_collection(&name, entry),
+            PanelAction::RenameCollection(id, name) => self.store.rename_collection(id, &name),
+            PanelAction::DeleteCollection(id) => self.store.delete_collection(id),
+            PanelAction::SetCollected { collection, entry, collected } => {
+                self.store.set_collected(collection, entry, collected)
+            }
+            PanelAction::CopyPalette(id, format) => {
+                self.copy_palette(id, format);
+                Ok(())
+            }
             PanelAction::SetPaused(paused) => {
                 self.set_paused(paused);
                 Ok(())
@@ -887,6 +900,7 @@ impl eframe::App for ClipCraft {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::mpsc::channel;
+    use std::sync::{Mutex, PoisonError};
 
     use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Shortcut, ShortcutAction, Tab, TextAction};
     use clipcraft_platform::{Startup, SystemClipboard};
@@ -899,6 +913,9 @@ pub(crate) mod tests {
     use super::{AppEvent, ClipCraft, Parked, Parts, instance, position_near};
     use crate::shortcuts::Shortcuts;
     use crate::shortcuts::tests::FakeWindows;
+
+    /// Held by tests that use the system clipboard, which they all share.
+    pub(crate) static CLIPBOARD: Mutex<()> = Mutex::new(());
 
     /// The window commands of one frame that first receives `events`. No
     /// window exists; the commands are what eframe would carry out.
@@ -1040,6 +1057,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "writes the system clipboard; run it in a session or window station of its own"]
     fn each_press_puts_the_next_entry_on_the_clipboard() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner);
         let ctx = Context::default();
         let (mut app, dir) = hidden_app(&ctx, "stack-clipboard");
         let on_clipboard = || arboard::Clipboard::new().unwrap().get_text().unwrap();

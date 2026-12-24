@@ -20,10 +20,12 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   way it was copied; see [Colour formats](#colour-formats).
 - Offers [actions that fit an entry](#smart-actions): links without tracking or as
   Markdown, formatted or minified JSON, images saved as PNG.
+- Groups entries in [collections](#collections) that clean-up never empties, and
+  exports their colours as CSS variables or for Tailwind.
 - Collects several entries in a [paste stack](#paste-stack) and pastes them one
   by one without reopening the window.
-- Search-as-you-type, an All / Pinned tab, pinning, labels and deletion. A
-  label hides the entry's content until you choose Show original.
+- Search-as-you-type, tabs for All, Pinned and a collection, pinning, labels and
+  deletion. A label hides the entry's content until you choose Show original.
 - Quick paste with `Alt+1`–`Alt+9`, or `Enter` on the selected entry.
 - The Win+V Panel Tweaks settings: text lines per entry, fitting the window
   to a number of entries, content size, quick-paste on or off, and Chrome/Edge
@@ -37,14 +39,15 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
 - Respects the private markers set by password managers, and capture can be
   paused from the window or the tray.
 - History stays in one local SQLite file. Unpinned entries expire after 30
-  days, past 500 entries or past 256 MB of images.
+  days, past 500 entries or past 256 MB of images, unless they are in a
+  collection.
 - [Backs up](#backup-and-restore) the history and the settings to one file, and
   says what restoring it changes before it does.
 
 See [the feature inventory](plans/261222-0248-port-clipboard-mods/feature-inventory.md)
 for what came over from Win+V and Win+V Panel Tweaks and what did not.
 
-Planned: collections and smart lists, and snippets.
+Planned: smart lists.
 
 ## Download
 
@@ -84,7 +87,7 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 | `Ctrl+Shift+Enter` | Cancel the paste stack |
 | `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` | Content size |
 | `Ctrl+P` / `F2` / `Ctrl+Del` | Pin / label / delete |
-| `Ctrl+Tab` | Switch between All and Pinned |
+| `Ctrl+Tab` | Switch between All, Pinned and the collection shown last |
 | `Esc` | Clear search, then hide |
 
 The window opens next to the pointer, moves by any empty part and resizes from
@@ -152,6 +155,42 @@ entry. Those that paste also leave the result on the clipboard.
   without visiting the site.
 - **JSON.** Only the space between the parts changes. Long numbers, repeated keys
   and the order of keys stay. Text that is not valid JSON does not offer this.
+
+## Collections
+
+A collection groups entries that belong together: a project's colours, images
+and texts you reuse.
+
+- **Fill it.** An entry's menu › **Collections** lists them with a tick on those
+  that hold the entry; choose one to add or remove it, or **New collection…**. An
+  entry can be in several.
+- **Open it.** The tab with a folder shows one collection, in the order you added
+  its entries. Click it for the menu to show another, rename or delete it. Search
+  and pasting work as in the other tabs.
+- **Text to reuse.** Give a text entry a label (`F2`) and put it in a collection.
+- **Clean-up.** Entries in a collection stay, however old or large, and do not
+  count towards the limits; **Clear unpinned items** keeps them too. The menu shows
+  the collection's size. Deleting an entry yourself removes it everywhere.
+- **Deleting a collection** keeps its entries in the history. The limits apply to
+  them again, so the next clean-up may remove old ones that are not pinned.
+
+The menu copies the collection's colours, in order, to the clipboard:
+
+| Item | Result |
+|---|---|
+| **Copy as CSS variables** | `:root { --brand: #FF6842; }` |
+| **Copy as Tailwind v4 theme** | `@theme { --color-brand: #FF6842; }` |
+| **Copy as Tailwind v3 config** | `theme: { extend: { colors: { 'brand': { DEFAULT: '#FF6842' } } } }` |
+
+The Tailwind v3 text holds only the colours. Merge its `theme.extend.colors` into
+your `tailwind.config.js`; do not replace the file, or its `content` is lost and
+Tailwind generates no classes.
+
+A colour is named after its label, in plain letters and digits: "Đỏ đậm" becomes
+`do-dam`. Without a label it is `color-` and its place among the colours. A name
+used twice gets a number. In Tailwind, a colour called "Red" becomes `bg-red` and
+leaves `bg-red-500` and the other reds as they are. Only a label that names one of
+Tailwind's colours exactly, such as "White" or "Red 500", replaces that colour.
 
 ## Paste stack
 
@@ -265,20 +304,21 @@ program is gone, but keeps it in the list.
 ## Backup and restore
 
 The window's ⋯ menu › **Back up to a file…** saves the whole history (text with
-its formatting, colours, images, pins and labels) and the settings, theme and
-shortcuts included, to one `.clipcraft` file. The file is **not encrypted**:
+its formatting, colours, images, pins, labels and collections) and the settings,
+theme and shortcuts included, to one `.clipcraft` file. The file is **not encrypted**:
 anyone who can open it can read what you copied. It is an ordinary SQLite
 database, so other programs can read the exported entries too.
 
 **Restore a backup…** first shows what would change: how many entries are added,
-pinned or labelled, and every setting with its old and new value. Nothing changes
-until you choose **Restore**; `Esc` cancels.
+pinned, labelled or put in a collection, and every setting with its old and new
+value. Nothing changes until you choose **Restore**; `Esc` cancels.
 
-- **Your history.** Entries are added to it. None are deleted or unpinned. Where
-  an entry has another label in the backup, the backup's label replaces yours.
-- **Limits.** Pinned entries always come back. Others come back, newest first,
-  while the history has room for them; the rest are left out, and the page says
-  how many. Entries last used more than 15 days ago count as used 15 days ago, so
+- **Your history.** Entries are added to it. None are deleted, unpinned or taken
+  out of a collection. Collections with the same name are joined. Where an entry
+  has another label in the backup, the backup's label replaces yours.
+- **Limits.** Pinned entries and those in a collection always come back. Others
+  come back, newest first, while the history has room for them; the rest are left
+  out, and the page says how many. Entries last used more than 15 days ago count as used 15 days ago, so
   they are not removed at once for being old. When the history fills up later,
   restored entries you have not used since go before your own.
 - **Settings.** All are replaced by the backup's, except the window's size. A
@@ -302,7 +342,7 @@ screen; they do not encrypt it, and neither does a [backup](#backup-and-restore)
 
 | Crate | Role |
 |---|---|
-| `clipcraft-core` | Entry model, colour parsing, link and JSON actions, search, retention |
+| `clipcraft-core` | Entry model, colour parsing, link and JSON actions, palettes, search, retention |
 | `clipcraft-storage` | SQLite history, dedupe, thumbnails, backups |
 | `clipcraft-platform` | Clipboard watching and writing, Ctrl+V keystroke, Start with Windows |
 | `clipcraft-win-v` | Win+V takeover through a keyboard hook |
