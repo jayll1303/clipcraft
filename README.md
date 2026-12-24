@@ -18,6 +18,8 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   text keeps its formatting and can also be pasted as plain text.
 - Pastes a copied colour as HEX, RGB or HSL from the entry's menu, whichever
   way it was copied; see [Colour formats](#colour-formats).
+- Offers [actions that fit an entry](#smart-actions): links without tracking or as
+  Markdown, formatted or minified JSON, images saved as PNG.
 - Collects several entries in a [paste stack](#paste-stack) and pastes them one
   by one without reopening the window.
 - Search-as-you-type, an All / Pinned tab, pinning, labels and deletion. A
@@ -130,6 +132,26 @@ choose.
   whole numbers, or one decimal where whole numbers would give a different
   colour (`#FF0001` is `hsl(359.8, 100%, 50%)`), so every format reads back as
   the same 8-bit colour.
+
+## Smart actions
+
+An entry's menu (right-click, or ⋯ on the row) adds the actions that fit what it
+holds. They run on your computer, without the network, and never change the
+entry. Those that paste also leave the result on the clipboard.
+
+| Entry | Action | Result |
+|---|---|---|
+| Link | **Paste without tracking** | The link without parameters such as `utm_source`, `fbclid` and `gclid`; shown only if it has any |
+| Link | **Paste as Markdown link** | `[egui.rs](https://egui.rs)` |
+| JSON object or array | **Paste formatted JSON** | One value per line, indented by two spaces |
+| JSON object or array | **Paste minified JSON** | No spaces between the parts |
+| Image | **Save as PNG…** | A file with the pixels that were copied |
+
+- **Links.** The other parameters, their order and the part after `#` stay as
+  copied. The Markdown link shows the address, as the page's title is not known
+  without visiting the site.
+- **JSON.** Only the space between the parts changes. Long numbers, repeated keys
+  and the order of keys stay. Text that is not valid JSON does not offer this.
 
 ## Paste stack
 
@@ -280,7 +302,7 @@ screen; they do not encrypt it, and neither does a [backup](#backup-and-restore)
 
 | Crate | Role |
 |---|---|
-| `clipcraft-core` | Entry model, colour parsing, search, retention |
+| `clipcraft-core` | Entry model, colour parsing, link and JSON actions, search, retention |
 | `clipcraft-storage` | SQLite history, dedupe, thumbnails, backups |
 | `clipcraft-platform` | Clipboard watching and writing, Ctrl+V keystroke, Start with Windows |
 | `clipcraft-win-v` | Win+V takeover through a keyboard hook |

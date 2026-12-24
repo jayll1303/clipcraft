@@ -1,5 +1,6 @@
 //! What ClipCraft captures from the clipboard and keeps in its history.
 
+use crate::action::TextAction;
 use crate::color::{self, ColorFormat, Rgba};
 
 /// An image as 8-bit RGBA rows, top to bottom.
@@ -28,6 +29,8 @@ pub enum PasteAs {
     PlainText,
     /// A colour rewritten in another notation, without formatting.
     Color(ColorFormat),
+    /// A link or JSON changed by an action, without formatting.
+    Changed(TextAction),
 }
 
 impl Captured {
@@ -68,8 +71,8 @@ impl Captured {
         }
     }
 
-    /// What to put on the clipboard for `paste_as`. Text that is not a colour
-    /// has no colour formats and stays as it is.
+    /// What to put on the clipboard for `paste_as`. Text it does not fit, such
+    /// as a colour format for text that is not a colour, stays as it is.
     pub fn into_pasted(self, paste_as: PasteAs) -> Captured {
         match (paste_as, &self) {
             (PasteAs::Original, _) => self,
@@ -77,7 +80,10 @@ impl Captured {
             (PasteAs::Color(format), Captured::Text(text) | Captured::Rich { text, .. }) => {
                 color::parse(text).map_or(self, |color| Captured::Text(color.to_format(format)))
             }
-            (PasteAs::Color(_), Captured::Image(_)) => self,
+            (PasteAs::Changed(action), Captured::Text(text) | Captured::Rich { text, .. }) => {
+                action.apply(text).map_or(self, Captured::Text)
+            }
+            (PasteAs::Color(_) | PasteAs::Changed(_), Captured::Image(_)) => self,
         }
     }
 }
@@ -138,6 +144,13 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The actions that fit what the entry holds. Tries each of them, which
+    /// takes a while for long JSON.
+    pub fn actions(&self) -> impl Iterator<Item = TextAction> {
+        let text = (self.kind == EntryKind::Text).then_some(self.text.as_str());
+        TextAction::ALL.into_iter().filter(move |action| text.is_some_and(|text| action.fits(text)))
+    }
+
     pub fn color(&self) -> Option<Rgba> {
         match self.kind {
             EntryKind::Color => color::parse(&self.text),

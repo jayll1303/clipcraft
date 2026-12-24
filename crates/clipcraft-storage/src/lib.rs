@@ -277,7 +277,7 @@ fn png_bytes(image: &image::DynamicImage) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use clipcraft_core::{Captured, ColorFormat, EntryKind, PasteAs, Retention, RgbaImage};
+    use clipcraft_core::{Captured, ColorFormat, EntryKind, PasteAs, Retention, RgbaImage, TextAction};
 
     use super::Store;
 
@@ -391,6 +391,25 @@ mod tests {
         assert_eq!(pasted, text("rgba(255, 104, 66, 0.5)"));
         assert_eq!(store.list().unwrap(), before);
         assert_eq!(store.content(id).unwrap(), Some(text("#ff684280")));
+    }
+
+    #[test]
+    fn pasting_through_an_action_leaves_the_entry_as_copied() {
+        let store = Store::open_in_memory().unwrap();
+        for (copied, action, wanted) in [
+            ("https://a.com/?utm_source=x", TextAction::CleanLink, "https://a.com/"),
+            ("https://a.com/", TextAction::MarkdownLink, "[a.com](https://a.com/)"),
+            ("[1, 2]", TextAction::FormatJson, "[\n  1,\n  2\n]"),
+            ("{ }", TextAction::MinifyJson, "{}"),
+        ] {
+            let rich = Captured::Rich { text: copied.into(), html: "<a>x</a>".into() };
+            let id = store.record(&rich, 1).unwrap();
+            let before = store.list().unwrap();
+            let pasted = store.content(id).unwrap().unwrap().into_pasted(PasteAs::Changed(action));
+            assert_eq!(pasted, text(wanted));
+            assert_eq!(store.list().unwrap(), before);
+            assert_eq!(store.content(id).unwrap(), Some(rich));
+        }
     }
 
     #[test]

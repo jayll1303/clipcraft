@@ -1,8 +1,10 @@
 //! Platform-free building blocks of ClipCraft: what a clipboard entry is, how
-//! colour strings are recognised, how the history is searched and which
-//! entries the retention policy removes, what restoring a backup changes, the
-//! paste stack and the shortcuts.
+//! its text can be changed when it is pasted, how colour strings are
+//! recognised, how the history is searched and which entries the retention
+//! policy removes, what restoring a backup changes, the paste stack and the
+//! shortcuts.
 
+pub mod action;
 pub mod color;
 pub mod entry;
 pub mod filter;
@@ -14,6 +16,7 @@ pub mod shortcut;
 pub mod stack;
 pub mod startup;
 
+pub use action::TextAction;
 pub use color::{ColorFormat, Rgba};
 pub use entry::{Captured, Entry, EntryKind, ImageMeta, PasteAs, RgbaImage};
 pub use filter::{Tab, filter_entries};

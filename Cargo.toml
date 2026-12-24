@@ -27,6 +27,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 rfd = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 tray-icon = "0.28"
 winresource = { version = "0.1", default-features = false }
