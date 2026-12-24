@@ -1,7 +1,7 @@
 //! What restoring a backup changes in the history. A restore only adds
 //! entries, pins and labels: nothing in the history is deleted or unpinned.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::Retention;
 
@@ -64,8 +64,9 @@ pub struct RestorePlan {
 /// clean-up would remove what was just restored.
 pub fn plan_restore(here: &[EntryState], backup: &[EntryState], retention: &Retention, now: i64) -> RestorePlan {
     let mut plan = RestorePlan::default();
-    let mut unpinned = here.iter().filter(|e| !e.pinned).count();
-    let mut image_bytes: u64 = here.iter().filter(|e| !e.pinned).map(|e| e.image_bytes).sum();
+    let pinned: HashSet<&[u8; 32]> = here.iter().chain(backup).filter(|e| e.pinned).map(|e| &e.hash).collect();
+    let unpinned_here = here.iter().filter(|e| !pinned.contains(&e.hash));
+    let (mut unpinned, mut image_bytes) = unpinned_here.fold((0, 0), |(count, bytes), e| (count + 1, bytes + e.image_bytes));
 
     let by_hash: HashMap<&[u8; 32], &EntryState> = here.iter().map(|e| (&e.hash, e)).collect();
     let mut missing = Vec::new();
@@ -78,8 +79,6 @@ pub fn plan_restore(here: &[EntryState], backup: &[EntryState], retention: &Rete
         let labels = entry.label.is_some() && entry.label != existing.label;
         if pins {
             plan.summary.pinned += 1;
-            unpinned -= 1;
-            image_bytes -= existing.image_bytes;
         }
         if labels {
             plan.summary.labelled += 1;

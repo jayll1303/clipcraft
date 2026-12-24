@@ -38,6 +38,9 @@ impl ClipCraft {
                     count.map(|count| (count, path)).map_err(|e| e.to_string())
                 })),
                 FileRequest::OpenBackup => {
+                    if path.is_some() {
+                        sender.send(AppEvent::CheckingBackup);
+                    }
                     AppEvent::BackupChosen(path.map(|path| Backup::open(&path).map(Box::new).map_err(|e| e.to_string())))
                 }
             });
@@ -163,8 +166,10 @@ mod tests {
         app.handle_action(ctx, action);
         let request = app.file_request.take().expect("a file dialog");
         app.ask_for_file(request, &eframe::Frame::_new_kittest());
-        let event = receiver.recv_timeout(Duration::from_secs(30)).expect("the result");
-        frame(app, ctx, vec![event]);
+        while app.choosing_file {
+            let event = receiver.recv_timeout(Duration::from_secs(30)).expect("the result");
+            frame(app, ctx, vec![event]);
+        }
     }
 
     fn copy(text: &str) -> AppEvent {

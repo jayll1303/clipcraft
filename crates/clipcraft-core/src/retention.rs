@@ -1,6 +1,8 @@
 //! Which unpinned entries to delete so the history stays within its count,
 //! age and image-size limits. Pinned entries are never removed.
 
+use std::cmp::Reverse;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
     /// Most unpinned entries kept.
@@ -22,15 +24,19 @@ impl Default for Retention {
 pub struct PruneCandidate {
     pub id: i64,
     pub pinned: bool,
+    /// Added by a restore and not used since. Goes before the user's own
+    /// entries when there are too many.
+    pub restored: bool,
     pub used_at: i64,
     pub image_bytes: u64,
 }
 
 impl Retention {
-    /// Ids to delete. `entries` may be in any order; newer entries win.
+    /// Ids to delete. `entries` may be in any order; newer entries win,
+    /// after those of the user.
     pub fn select_for_pruning(&self, entries: &[PruneCandidate], now: i64) -> Vec<i64> {
         let mut unpinned: Vec<&PruneCandidate> = entries.iter().filter(|e| !e.pinned).collect();
-        unpinned.sort_by(|a, b| b.used_at.cmp(&a.used_at).then(b.id.cmp(&a.id)));
+        unpinned.sort_by_key(|e| (e.restored, Reverse(e.used_at), Reverse(e.id)));
 
         let mut kept = 0usize;
         let mut image_bytes = 0u64;
@@ -55,7 +61,7 @@ mod tests {
     use super::{PruneCandidate, Retention};
 
     fn candidate(id: i64, used_at: i64, image_bytes: u64) -> PruneCandidate {
-        PruneCandidate { id, pinned: false, used_at, image_bytes }
+        PruneCandidate { id, pinned: false, restored: false, used_at, image_bytes }
     }
 
     #[test]
@@ -77,6 +83,15 @@ mod tests {
         let retention = Retention { max_image_bytes: 100, ..Retention::default() };
         let entries = [candidate(1, 3, 60), candidate(2, 2, 60), candidate(3, 1, 0)];
         assert_eq!(retention.select_for_pruning(&entries, 3), [2]);
+    }
+
+    #[test]
+    fn restored_entries_make_room_before_the_users_own() {
+        let retention = Retention { max_items: 2, max_age_secs: 100, max_image_bytes: 60 };
+        let restored = |id, used_at, bytes| PruneCandidate { restored: true, ..candidate(id, used_at, bytes) };
+        let entries = [restored(1, 90, 0), candidate(2, 10, 60), restored(3, 95, 60), candidate(4, 5, 0)];
+        assert_eq!(retention.select_for_pruning(&entries, 100), [3, 1]);
+        assert_eq!(retention.select_for_pruning(&[restored(1, 0, 0)], 101), [1], "they age like the others");
     }
 
     #[test]
