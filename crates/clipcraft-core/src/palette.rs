@@ -40,10 +40,12 @@ impl PaletteFormat {
         Some(match self {
             PaletteFormat::Css => format!(":root {{\n{}}}\n", lines("  --", ": ", ";")),
             PaletteFormat::Tailwind4 => format!("@theme {{\n{}}}\n", lines("  --color-", ": ", ";")),
+            // As `DEFAULT`, a colour named `red` joins Tailwind's own reds. As a
+            // plain value it would replace them all.
             PaletteFormat::Tailwind3 => format!(
                 "/** @type {{import('tailwindcss').Config}} */\nmodule.exports = {{\n  theme: {{\n    extend: {{\n      \
                  colors: {{\n{}      }},\n    }},\n  }},\n}};\n",
-                lines("        '", "': '", "',")
+                lines("        '", "': { DEFAULT: '", "' },")
             ),
         })
     }
@@ -110,8 +112,8 @@ module.exports = {
   theme: {
     extend: {
       colors: {
-        'brand': '#FF6842',
-        'color-2': '#2B2D4280',
+        'brand': { DEFAULT: '#FF6842' },
+        'color-2': { DEFAULT: '#2B2D4280' },
       },
     },
   },

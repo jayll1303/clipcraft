@@ -24,8 +24,8 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   exports their colours as CSS variables or for Tailwind.
 - Collects several entries in a [paste stack](#paste-stack) and pastes them one
   by one without reopening the window.
-- Search-as-you-type, an All / Pinned tab, pinning, labels and deletion. A
-  label hides the entry's content until you choose Show original.
+- Search-as-you-type, tabs for All, Pinned and a collection, pinning, labels and
+  deletion. A label hides the entry's content until you choose Show original.
 - Quick paste with `Alt+1`–`Alt+9`, or `Enter` on the selected entry.
 - The Win+V Panel Tweaks settings: text lines per entry, fitting the window
   to a number of entries, content size, quick-paste on or off, and Chrome/Edge
@@ -180,11 +180,17 @@ The menu copies the collection's colours, in order, to the clipboard:
 |---|---|
 | **Copy as CSS variables** | `:root { --brand: #FF6842; }` |
 | **Copy as Tailwind v4 theme** | `@theme { --color-brand: #FF6842; }` |
-| **Copy as Tailwind v3 config** | A `tailwind.config.js` with `theme.extend.colors` |
+| **Copy as Tailwind v3 config** | `theme: { extend: { colors: { 'brand': { DEFAULT: '#FF6842' } } } }` |
+
+The Tailwind v3 text holds only the colours. Merge its `theme.extend.colors` into
+your `tailwind.config.js`; do not replace the file, or its `content` is lost and
+Tailwind generates no classes.
 
 A colour is named after its label, in plain letters and digits: "Đỏ đậm" becomes
 `do-dam`. Without a label it is `color-` and its place among the colours. A name
-used twice gets a number.
+used twice gets a number. In Tailwind, a colour called "Red" becomes `bg-red` and
+leaves `bg-red-500` and the other reds as they are. Only a label that names one of
+Tailwind's colours exactly, such as "White" or "Red 500", replaces that colour.
 
 ## Paste stack
 
