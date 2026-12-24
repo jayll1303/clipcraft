@@ -900,6 +900,7 @@ impl eframe::App for ClipCraft {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::mpsc::channel;
+    use std::sync::{Mutex, PoisonError};
 
     use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Shortcut, ShortcutAction, Tab, TextAction};
     use clipcraft_platform::{Startup, SystemClipboard};
@@ -912,6 +913,9 @@ pub(crate) mod tests {
     use super::{AppEvent, ClipCraft, Parked, Parts, instance, position_near};
     use crate::shortcuts::Shortcuts;
     use crate::shortcuts::tests::FakeWindows;
+
+    /// Held by tests that use the system clipboard, which they all share.
+    pub(crate) static CLIPBOARD: Mutex<()> = Mutex::new(());
 
     /// The window commands of one frame that first receives `events`. No
     /// window exists; the commands are what eframe would carry out.
@@ -1053,6 +1057,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "writes the system clipboard; run it in a session or window station of its own"]
     fn each_press_puts_the_next_entry_on_the_clipboard() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner);
         let ctx = Context::default();
         let (mut app, dir) = hidden_app(&ctx, "stack-clipboard");
         let on_clipboard = || arboard::Clipboard::new().unwrap().get_text().unwrap();

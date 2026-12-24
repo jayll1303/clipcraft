@@ -36,11 +36,13 @@ impl ClipCraft {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::PoisonError;
+
     use clipcraft_core::{Captured, PaletteFormat, Tab};
     use clipcraft_ui::PanelAction;
     use eframe::egui::Context;
 
-    use crate::tests::{frame, hidden_app};
+    use crate::tests::{CLIPBOARD, frame, hidden_app};
     use crate::{AppEvent, ClipCraft};
 
     /// An app whose collection Brand holds #FF6842 and a text; returns its id.
@@ -94,6 +96,7 @@ mod tests {
     #[test]
     #[ignore = "writes the system clipboard; run it in a session or window station of its own"]
     fn a_palette_goes_on_the_clipboard() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner);
         let ctx = Context::default();
         let (mut app, dir, brand) = with_brand(&ctx, "palette-clipboard");
         app.handle_action(&ctx, PanelAction::CopyPalette(brand, PaletteFormat::Tailwind4));
