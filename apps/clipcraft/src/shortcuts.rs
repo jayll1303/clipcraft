@@ -180,6 +180,45 @@ impl Shortcuts {
         Ok(())
     }
 
+    /// Changes every shortcut that differs between the settings at once, so that
+    /// two of them can be swapped. Returns `new` with the shortcuts that could
+    /// be changed, and what to tell the user about the others. The stack's is
+    /// not held afterwards.
+    pub fn change_all(&mut self, old: &Settings, new: Settings) -> (Settings, Option<String>) {
+        let mut settings = new;
+        let differs = |action: &ShortcutAction| old.shortcut(*action) != new.shortcut(*action);
+        // A variable wins over the setting, which is only kept.
+        let changed: Vec<ShortcutAction> =
+            ShortcutAction::ALL.into_iter().filter(differs).filter(|a| self.wanted[*a as usize].variable.is_none()).collect();
+        for action in &changed {
+            self.release(*action);
+        }
+        let mut refused = Vec::new();
+        let mut problems = Vec::new();
+        for action in changed {
+            if let Err(problem) = self.change(action, new.shortcut(action)) {
+                refused.push(action);
+                problems.push(problem);
+            }
+        }
+        for action in refused {
+            let back = old.shortcut(action);
+            settings.set_shortcut(action, back);
+            if self.change(action, back).is_err() {
+                self.wanted[action as usize] = Wanted::from_settings(back);
+            }
+        }
+        (settings, (!problems.is_empty()).then(|| problems.join(" ")))
+    }
+
+    /// Gives the shortcut of `action` back and forgets which one it was.
+    fn release(&mut self, action: ShortcutAction) {
+        if let Some((hotkey, _)) = self.held[action as usize].take() {
+            self.give_back(hotkey);
+        }
+        self.wanted[action as usize].hotkey = None;
+    }
+
     /// Takes the stack's shortcut, or gives it back.
     pub fn hold_next(&mut self, hold: bool) {
         let index = ShortcutAction::PasteNext as usize;

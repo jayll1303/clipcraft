@@ -10,6 +10,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_icon;
+mod backup;
+mod files;
 mod instance;
 mod shortcuts;
 mod tray;
@@ -22,10 +24,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clipcraft_core::{Captured, Entry, PasteAs, PasteStack, Retention, Settings, Shortcut, ShortcutAction, Tab, WIN_V_REFUSED};
 use clipcraft_platform::{Startup, SystemClipboard, cursor_position, send_paste_keystroke};
-use clipcraft_storage::Store;
+use clipcraft_storage::{Backup, Store};
 use clipcraft_ui::{HistoryPanel, ImageDetail, PanelAction, ThemeId};
 use clipcraft_win_v::{WinV, modifiers_held, numpad_digit_held, win_held};
 use eframe::egui::{self, ViewportCommand};
+use files::{AskForFile, FileRequest};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use shortcuts::{Registrar, Shortcuts};
 
@@ -56,6 +59,13 @@ pub enum AppEvent {
     PastedNext,
     TogglePause,
     SetTheme(ThemeId),
+    /// How many entries were backed up to which file, or why not; `None` if the
+    /// user chose no file.
+    BackedUp(Option<Result<(usize, PathBuf), String>>),
+    /// A backup was chosen and is being checked, which can take a while.
+    CheckingBackup,
+    /// The backup to restore, once the user agrees.
+    BackupChosen(Option<Result<Box<Backup>, String>>),
     Quit,
 }
 
@@ -143,6 +153,7 @@ fn main() -> eframe::Result {
                 numpad_digit_held,
                 win_v,
                 startup: Startup::new(),
+                ask_for_file: Box::new(files::ask_with_dialog),
                 instance,
                 dir,
                 theme,
@@ -192,13 +203,14 @@ fn open_store() -> Result<Option<(Store, instance::Primary, PathBuf)>, String> {
     let in_dir = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(&dir).map_err(|e| in_dir(&e))?;
     let Some(primary) = instance::claim(&dir).map_err(|e| in_dir(&e))? else { return Ok(None) };
-    let store = Store::open(&dir.join("history.sqlite3")).map_err(|e| e.to_string())?;
+    let store = Store::open(&dir.join(HISTORY_FILE)).map_err(|e| e.to_string())?;
     Ok(Some((store, primary, dir)))
 }
 
 /// Why shortcuts that arrive from Windows in another form are refused.
 const ALT_F4_REFUSED: &str = "Alt+F4 closes windows. Choose another shortcut.";
 const NUMBER_PAD_REFUSED: &str = "Digits of the number pad cannot be used. Press one above the letters.";
+const HISTORY_FILE: &str = "history.sqlite3";
 const THEME_FILE: &str = "theme";
 
 /// The theme saved last time, or the default one.
@@ -281,6 +293,7 @@ struct Parts {
     numpad_digit_held: fn() -> bool,
     win_v: WinV,
     startup: Startup,
+    ask_for_file: AskForFile,
     instance: instance::PrimaryGuard,
     dir: PathBuf,
     theme: ThemeId,
@@ -302,6 +315,13 @@ struct ClipCraft {
     win_v: WinV,
     /// Whether Windows starts ClipCraft at sign-in.
     startup: Startup,
+    ask_for_file: AskForFile,
+    /// The file to ask for once the window can own the dialog.
+    file_request: Option<FileRequest>,
+    /// A file dialog is open, or what it was for is being done.
+    choosing_file: bool,
+    /// The backup the user is asked about.
+    restoring: Option<Box<Backup>>,
     /// Kept alive so a second launch finds this instance.
     _instance: instance::PrimaryGuard,
     panel: HistoryPanel,
@@ -341,6 +361,10 @@ impl ClipCraft {
             numpad_digit_held: parts.numpad_digit_held,
             win_v: parts.win_v,
             startup: parts.startup,
+            ask_for_file: parts.ask_for_file,
+            file_request: None,
+            choosing_file: false,
+            restoring: None,
             _instance: parts.instance,
             panel: HistoryPanel::default(),
             dir: parts.dir,
@@ -380,6 +404,7 @@ impl ClipCraft {
                 self.stack.retain(|id| entries.iter().any(|e| e.id == id));
                 self.entries = entries;
                 self.show_stack();
+                self.show_restore();
             }
             Err(e) => self.panel.set_status(Some(format!("Could not read history: {e}"))),
         }
@@ -536,6 +561,7 @@ impl ClipCraft {
         }
         let saved = save_settings(&self.dir, &settings);
         self.report("Could not save the settings", saved);
+        self.show_restore();
     }
 
     fn set_startup(&mut self, on: bool) {
@@ -601,6 +627,9 @@ impl ClipCraft {
             }
             AppEvent::TogglePause => self.set_paused(!self.clipboard.is_paused()),
             AppEvent::SetTheme(theme) => self.set_theme(ctx, theme),
+            AppEvent::BackedUp(result) => self.backed_up(ctx, result),
+            AppEvent::CheckingBackup => self.panel.set_notice("Checking the backup…".into()),
+            AppEvent::BackupChosen(result) => self.backup_chosen(ctx, result),
             AppEvent::Quit => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -672,6 +701,22 @@ impl ClipCraft {
             }
             PanelAction::SetTheme(theme) => {
                 self.set_theme(ctx, theme);
+                Ok(())
+            }
+            PanelAction::BackUp => {
+                self.file_request = Some(self.suggested_backup());
+                Ok(())
+            }
+            PanelAction::ChooseBackup => {
+                self.file_request = Some(FileRequest::OpenBackup);
+                Ok(())
+            }
+            PanelAction::Restore => {
+                self.restore(ctx);
+                Ok(())
+            }
+            PanelAction::CancelRestore => {
+                self.cancel_restore();
                 Ok(())
             }
             PanelAction::Hide => {
@@ -801,13 +846,13 @@ impl eframe::App for ClipCraft {
             ctx.set_zoom_factor(zoom_of(&settings));
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        if self.visible && self.was_focused && !focused && self.pending_paste.is_none() {
+        if self.visible && self.was_focused && !focused && self.pending_paste.is_none() && !self.choosing_file {
             self.hide(ctx);
         }
         self.was_focused = self.visible && focused;
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let paused = self.clipboard.is_paused();
         let store = &self.store;
@@ -819,6 +864,9 @@ impl eframe::App for ClipCraft {
         for action in actions {
             self.handle_action(&ctx, action);
         }
+        if let Some(request) = self.file_request.take() {
+            self.ask_for_file(request, frame);
+        }
         if self.pending_paste.is_some() {
             ctx.request_repaint();
         }
@@ -826,7 +874,7 @@ impl eframe::App for ClipCraft {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc::channel;
 
     use clipcraft_core::{Captured, ColorFormat, PasteAs, Settings, Shortcut, ShortcutAction, Tab};
@@ -843,7 +891,7 @@ mod tests {
 
     /// The window commands of one frame that first receives `events`. No
     /// window exists; the commands are what eframe would carry out.
-    fn frame(app: &mut ClipCraft, ctx: &Context, events: Vec<AppEvent>) -> Vec<ViewportCommand> {
+    pub(crate) fn frame(app: &mut ClipCraft, ctx: &Context, events: Vec<AppEvent>) -> Vec<ViewportCommand> {
         let (sender, receiver) = channel();
         events.into_iter().for_each(|event| sender.send(event).unwrap());
         app.events = receiver;
@@ -854,14 +902,14 @@ mod tests {
 
     /// An app without a window, tray or shortcuts, waiting hidden; returns
     /// its folder too.
-    fn hidden_app(ctx: &Context, name: &str) -> (ClipCraft, std::path::PathBuf) {
+    pub(crate) fn hidden_app(ctx: &Context, name: &str) -> (ClipCraft, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("clipcraft-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (sender, events) = channel();
         let sender = super::EventSender { sender, ctx: ctx.clone() };
         let settings = Settings { window_size: Some((600.0, 700.0)), ..Settings::default() };
         let parts = Parts {
-            store: Store::open_in_memory().unwrap(),
+            store: Store::open(&dir.join(super::HISTORY_FILE)).unwrap(),
             clipboard: SystemClipboard::new(),
             events,
             sender: sender.clone(),
@@ -873,6 +921,7 @@ mod tests {
             numpad_digit_held: || false,
             win_v: WinV::new(|| {}),
             startup: Startup::at(&startup_key(&dir), &dir.join("clipcraft.exe")),
+            ask_for_file: Box::new(|_, _| Box::new(|| None)),
             instance: instance::claim(&dir).unwrap().unwrap().serve(sender),
             dir: dir.clone(),
             theme: ThemeId::default(),

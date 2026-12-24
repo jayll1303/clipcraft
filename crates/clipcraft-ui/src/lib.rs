@@ -7,6 +7,7 @@
 mod cards;
 mod list;
 mod preview;
+mod restore;
 pub mod theme;
 mod widgets;
 
@@ -18,6 +19,7 @@ use egui::{
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
     ViewportCommand, text::LayoutJob,
 };
+pub use restore::{RestorePreview, settings_changes};
 pub use theme::{ThemeId, install as install_theme};
 use theme::{Layout, Look, TabStyle};
 use widgets::{Icon, Images, icon_button, key_hint, pill};
@@ -60,6 +62,13 @@ pub enum PanelAction {
     /// Windows key was among them.
     SetShortcut(ShortcutAction, Shortcut),
     ResetShortcut(ShortcutAction),
+    /// Choose a file and write a backup to it.
+    BackUp,
+    /// Choose a backup and show what restoring it changes.
+    ChooseBackup,
+    /// Restore the backup whose changes are shown.
+    Restore,
+    CancelRestore,
     Hide,
     Quit,
 }
@@ -97,6 +106,10 @@ pub struct HistoryPanel {
     renaming: Option<(i64, String)>,
     /// A problem to show above the list, such as a failed paste.
     status: Option<String>,
+    /// Whether `status` is good news instead.
+    good_news: bool,
+    /// The backup the user is asked about, instead of showing the history.
+    restore: Option<RestorePreview>,
     /// How the window is opened, e.g. "Ctrl+Alt+V", for the empty state.
     shortcut: Option<String>,
     theme: ThemeId,
@@ -223,6 +236,32 @@ impl HistoryPanel {
 
     pub fn set_status(&mut self, status: Option<String>) {
         self.status = status;
+        self.good_news = false;
+    }
+
+    /// Shows that something worked, where problems are shown.
+    pub fn set_notice(&mut self, notice: String) {
+        self.status = Some(notice);
+        self.good_news = true;
+    }
+
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// Asks whether to restore a backup, or goes back to the history.
+    pub fn set_restore(&mut self, restore: Option<RestorePreview>) {
+        if restore.is_some() {
+            self.renaming = None;
+            self.recording = None;
+        } else if self.restore.is_some() {
+            self.focus_search = true;
+        }
+        self.restore = restore;
+    }
+
+    pub fn restore(&self) -> Option<&RestorePreview> {
+        self.restore.as_ref()
     }
 
     pub fn set_shortcut(&mut self, shortcut: Option<String>) {
@@ -281,6 +320,10 @@ impl HistoryPanel {
     pub fn show(&mut self, ui: &mut Ui, entries: &[Entry], paused: bool, source: ImageSource<'_>) -> Vec<PanelAction> {
         let look = self.theme.look();
         let mut actions = Vec::new();
+        if self.restore.is_some() {
+            self.restore_page(ui, &look, paused, &mut actions);
+            return actions;
+        }
         let visible = filter_entries(entries, self.tab, &self.query);
         self.selected = self.selected.min(visible.len().saturating_sub(1));
         let selected_id = visible.get(self.selected).map(|e| e.id);
@@ -322,6 +365,20 @@ impl HistoryPanel {
         actions
     }
 
+    /// Asks about the chosen backup in the place of the history, so no key or
+    /// click pastes meanwhile.
+    fn restore_page(&mut self, ui: &mut Ui, look: &Look, paused: bool, actions: &mut Vec<PanelAction>) {
+        let window = self.window(ui, look, paused, actions);
+        let content = UiBuilder::new().max_rect(window.shrink(look.padding + 6.0)).layout(EguiLayout::top_down(Align::Min));
+        ui.scope_builder(content, |ui| {
+            self.status_bar(ui, look);
+            if let Some(preview) = &self.restore {
+                restore::show(ui, look, preview, actions);
+            }
+        });
+        resize_grip(ui, window, look);
+    }
+
     /// Paints the window and makes its empty parts drag it; returns its rect.
     fn window(&mut self, ui: &mut Ui, look: &Look, paused: bool, actions: &mut Vec<PanelAction>) -> Rect {
         let mut window = ui.max_rect();
@@ -334,7 +391,9 @@ impl HistoryPanel {
         if background.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        background.context_menu(|ui| window_menu(ui, &self.menu_info(paused), actions));
+        if self.restore.is_none() {
+            background.context_menu(|ui| window_menu(ui, &self.menu_info(paused), actions));
+        }
         paint_window(ui, look, window);
         window
     }
@@ -684,18 +743,19 @@ impl HistoryPanel {
 
     fn status_bar(&mut self, ui: &mut Ui, look: &Look) {
         let Some(status) = self.status.clone() else { return };
+        let (fill, color) = if self.good_news { (look.input, look.text) } else { (look.danger_fill, look.danger) };
         let frame = Frame::new()
-            .fill(look.danger_fill)
+            .fill(fill)
             .corner_radius(CornerRadius::same(look.row_radius.min(8)))
             .inner_margin(Margin::symmetric(12, 8));
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.with_layout(EguiLayout::right_to_left(Align::Min), |ui| {
-                let close = Button::new(RichText::new("✕").color(look.danger)).frame_when_inactive(false);
+                let close = Button::new(RichText::new("✕").color(color)).frame_when_inactive(false);
                 if ui.add(close).on_hover_text("Dismiss").clicked() {
                     self.status = None;
                 }
-                ui.add(egui::Label::new(RichText::new(status).color(look.danger).font(look.font(12.5))).wrap());
+                ui.add(egui::Label::new(RichText::new(status).color(color).font(look.font(12.5))).wrap());
             });
         });
         ui.add_space(6.0);
@@ -949,6 +1009,8 @@ struct MenuInfo<'p> {
 
 fn window_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction>) {
     ui.set_min_width(190.0);
+    // Tight rows, so the menu fits the lowest window (Shelf).
+    ui.spacing_mut().item_spacing.y = 2.0;
     let pause = if info.paused { "Resume capture" } else { "Pause capture" };
     if ui.button(pause).clicked() {
         actions.push(PanelAction::SetPaused(!info.paused));
@@ -962,6 +1024,12 @@ fn window_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction>)
         let height = ui.ctx().content_rect().height() - 30.0;
         egui::ScrollArea::vertical().max_height(height).show(ui, |ui| settings_menu(ui, info, actions));
     });
+    if ui.button("Back up to a file…").on_hover_text("Saves the history and the settings. The file is not encrypted.").clicked() {
+        actions.push(PanelAction::BackUp);
+    }
+    if ui.button("Restore a backup…").on_hover_text("Shows what will change before anything does.").clicked() {
+        actions.push(PanelAction::ChooseBackup);
+    }
     ui.separator();
     if ui.add(Button::new("Hide").shortcut_text("Esc")).clicked() {
         actions.push(PanelAction::Hide);
@@ -1196,10 +1264,10 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
 
 #[cfg(test)]
 mod tests {
-    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack, Shortcut, ShortcutAction, StartupState};
+    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack, RestoreSummary, Shortcut, ShortcutAction, StartupState};
     use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
-    use super::{HistoryPanel, PanelAction, ShortcutInfo, ThemeId, fit_window_height, install_theme, window_menu};
+    use super::{HistoryPanel, PanelAction, RestorePreview, ShortcutInfo, ThemeId, fit_window_height, install_theme, window_menu};
 
     fn entry(text: &str) -> Entry {
         Entry {
@@ -1297,18 +1365,22 @@ mod tests {
         texts
     }
 
-    /// Turns the mouse wheel over the open Settings; returns the texts on
-    /// screen, those of the menus first.
-    fn scroll_settings(headless: &mut Headless, distance: f32) -> Vec<(String, Rect)> {
-        let (_, texts) = headless.frames(vec![]);
-        headless.frame(vec![Event::PointerMoved(find(&texts, "Start with Windows").center())]);
-        headless.frames(vec![Event::MouseWheel {
+    fn wheel(distance: f32) -> Event {
+        Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, distance),
             phase: egui::TouchPhase::Move,
             source: egui::MouseWheelSource::Wheel,
             modifiers: Modifiers::NONE,
-        }]);
+        }
+    }
+
+    /// Turns the mouse wheel over the open Settings; returns the texts on
+    /// screen, those of the menus first.
+    fn scroll_settings(headless: &mut Headless, distance: f32) -> Vec<(String, Rect)> {
+        let (_, texts) = headless.frames(vec![]);
+        headless.frame(vec![Event::PointerMoved(find(&texts, "Start with Windows").center())]);
+        headless.frames(vec![wheel(distance)]);
         let (_, mut texts) = headless.frames(vec![]);
         texts.reverse();
         texts
@@ -1612,6 +1684,74 @@ mod tests {
                 let selects = theme == ThemeId::Studio && queued.is_empty();
                 assert_eq!(actions, if selects { vec![] } else { vec![wanted] }, "{theme:?}");
             }
+        }
+    }
+
+    #[test]
+    fn every_theme_offers_backup_and_restore() {
+        for theme in ThemeId::ALL {
+            for (item, wanted) in
+                [("Back up to a file…", PanelAction::BackUp), ("Restore a backup…", PanelAction::ChooseBackup)]
+            {
+                let mut headless = Headless::new(theme, entry("hello"));
+                let (_, texts) = headless.click(Pos2::new(3.0, 60.0), PointerButton::Secondary);
+                for text in [item, concat!("ClipCraft ", env!("CARGO_PKG_VERSION"))] {
+                    assert!(headless.screen.contains_rect(find(&texts, text)), "{theme:?}: {text} is cut off");
+                }
+                let (actions, _) = headless.click(find(&texts, item).center(), PointerButton::Primary);
+                assert_eq!(actions, [wanted], "{theme:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_theme_asks_before_restoring_and_pastes_nothing_meanwhile() {
+        let summary = RestoreSummary { added: 12, added_images: 3, pinned: 1, labelled: 4, relabelled: 2, left_out: 5 };
+        let preview = RestorePreview {
+            file: "ClipCraft 2026-12-24.clipcraft".into(),
+            made: "2026-12-24".into(),
+            summary,
+            settings: vec!["Theme: Command → Paper".into()],
+        };
+        for theme in ThemeId::ALL {
+            let mut headless = Headless::new(theme, entry("hello"));
+            headless.panel.set_restore(Some(preview.clone()));
+            let (_, texts) = headless.frames(vec![]);
+            let shown = [
+                "Restore this backup?",
+                "ClipCraft 2026-12-24.clipcraft · made 2026-12-24",
+                "Adds 12 entries, 3 of them images.",
+                "Cancel",
+                "Restore",
+            ];
+            for text in shown {
+                assert!(headless.screen.contains_rect(find(&texts, text)), "{theme:?}: {text} is cut off");
+            }
+            // The lowest window scrolls to the last lines.
+            headless.frame(vec![Event::PointerMoved(find(&texts, "History").center())]);
+            headless.frames(vec![wheel(-500.0)]);
+            let (_, texts) = headless.frames(vec![]);
+            for text in ["Deletes and unpins nothing.", "Theme: Command → Paper"] {
+                assert!(headless.screen.contains_rect(find(&texts, text)), "{theme:?}: {text} is out of reach");
+            }
+            assert!(!texts.iter().any(|(text, _)| text == "hello"), "{theme:?}: the history shows");
+            let keys = [key(Key::Enter, Modifiers::NONE), key(Key::Num1, Modifiers::ALT), key(Key::Delete, Modifiers::COMMAND)];
+            assert_eq!(headless.frames(keys.into()).0, [], "{theme:?}");
+            for (button, wanted) in [("Restore", PanelAction::Restore), ("Cancel", PanelAction::CancelRestore)] {
+                let (actions, _) = headless.click(find(&texts, button).center(), PointerButton::Primary);
+                assert_eq!(actions, [wanted], "{theme:?}");
+            }
+            assert_eq!(headless.frames(vec![key(Key::Escape, Modifiers::NONE)]).0, [PanelAction::CancelRestore]);
+
+            let nothing = RestorePreview { summary: RestoreSummary::default(), settings: vec![], ..preview.clone() };
+            headless.panel.set_restore(Some(nothing));
+            let (_, texts) = headless.frames(vec![]);
+            let (actions, _) = headless.click(find(&texts, "Restore").center(), PointerButton::Primary);
+            assert_eq!(actions, [], "{theme:?}: nothing to restore");
+
+            headless.panel.set_restore(None);
+            headless.frames(vec![]);
+            assert_eq!(headless.frames(vec![key(Key::Enter, Modifiers::NONE)]).0, [PanelAction::Paste(7)], "{theme:?}");
         }
     }
 

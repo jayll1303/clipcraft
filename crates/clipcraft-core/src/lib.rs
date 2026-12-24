@@ -1,11 +1,13 @@
 //! Platform-free building blocks of ClipCraft: what a clipboard entry is, how
 //! colour strings are recognised, how the history is searched and which
-//! entries the retention policy removes, the paste stack and the shortcuts.
+//! entries the retention policy removes, what restoring a backup changes, the
+//! paste stack and the shortcuts.
 
 pub mod color;
 pub mod entry;
 pub mod filter;
 pub mod flavor;
+pub mod restore;
 pub mod retention;
 pub mod settings;
 pub mod shortcut;
@@ -16,6 +18,7 @@ pub use color::{ColorFormat, Rgba};
 pub use entry::{Captured, Entry, EntryKind, ImageMeta, PasteAs, RgbaImage};
 pub use filter::{Tab, filter_entries};
 pub use flavor::{TextFlavor, text_flavor};
+pub use restore::{EntryState, RestoreChange, RestorePlan, RestoreSummary, plan_restore};
 pub use retention::{PruneCandidate, Retention};
 pub use settings::{MAX_LABEL_CHARS, Settings, limit_label};
 pub use shortcut::{Shortcut, ShortcutAction, WIN_V_REFUSED};
