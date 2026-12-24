@@ -1,5 +1,6 @@
 //! What restoring a backup changes in the history. A restore only adds
-//! entries, pins and labels: nothing in the history is deleted or unpinned.
+//! entries, pins, labels and collections: nothing in the history is deleted,
+//! unpinned or taken out of a collection.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,11 +20,29 @@ pub struct EntryState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionState {
+    /// Names that differ only in the case of the letters A to Z are the same.
+    pub name: String,
+    /// Ids of its entries, in order.
+    pub entries: Vec<i64>,
+}
+
+/// A history, here or in a backup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryState {
+    pub entries: Vec<EntryState>,
+    pub collections: Vec<CollectionState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreChange {
     /// Add the backup's entry with this id.
     Add { backup_id: i64, used_at: i64 },
     /// Give the entry that is already here this pin and label.
     Update { id: i64, pinned: bool, label: Option<String> },
+    AddCollection { name: String },
+    /// Put the entry with this content at the end of the collection.
+    Collect { collection: String, hash: [u8; 32] },
 }
 
 /// What a restore does, in numbers of entries.
@@ -38,70 +57,62 @@ pub struct RestoreSummary {
     pub labelled: usize,
     /// How many of those had another label.
     pub relabelled: usize,
-    /// Unpinned entries the history has no room for.
+    /// New collections.
+    pub collections: usize,
+    /// Entries put in a collection that is already here.
+    pub collected: usize,
+    /// Entries the history has no room for.
     pub left_out: usize,
 }
 
 impl RestoreSummary {
     /// Whether the history stays exactly as it is.
     pub fn changes_nothing(&self) -> bool {
-        self.added + self.pinned + self.labelled == 0
+        self.added + self.pinned + self.labelled + self.collections + self.collected == 0
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestorePlan {
-    /// Additions are ordered oldest first.
+    /// To be made in this order. Added entries are ordered oldest first.
     pub changes: Vec<RestoreChange>,
     pub summary: RestoreSummary,
 }
 
 /// Compares the history with a backup.
 ///
-/// Unpinned entries are added, newest first, only while they fit the limits of
-/// `retention`, so the next clean-up removes nothing to make room for them.
-/// Entries that are old by now count as used half the maximum age ago, or that
-/// clean-up would remove what was just restored.
-pub fn plan_restore(here: &[EntryState], backup: &[EntryState], retention: &Retention, now: i64) -> RestorePlan {
+/// Entries that are neither pinned nor in a collection are added, newest first,
+/// only while they fit the limits of `retention`, so the next clean-up removes
+/// nothing to make room for them. Entries that are old by now count as used half
+/// the maximum age ago, or that clean-up would remove what was just restored.
+pub fn plan_restore(here: &HistoryState, backup: &HistoryState, retention: &Retention, now: i64) -> RestorePlan {
     let mut plan = RestorePlan::default();
-    let pinned: HashSet<&[u8; 32]> = here.iter().chain(backup).filter(|e| e.pinned).map(|e| &e.hash).collect();
-    let unpinned_here = here.iter().filter(|e| !pinned.contains(&e.hash));
-    let (mut unpinned, mut image_bytes) = unpinned_here.fold((0, 0), |(count, bytes), e| (count + 1, bytes + e.image_bytes));
+    let here_by_hash: HashMap<&[u8; 32], &EntryState> = here.entries.iter().map(|e| (&e.hash, e)).collect();
+    let mut kept = kept_hashes(here);
+    kept.extend(kept_hashes(backup));
 
-    let by_hash: HashMap<&[u8; 32], &EntryState> = here.iter().map(|e| (&e.hash, e)).collect();
     let mut missing = Vec::new();
-    for entry in backup {
-        let Some(existing) = by_hash.get(&entry.hash) else {
-            missing.push(entry);
-            continue;
-        };
-        let pins = entry.pinned && !existing.pinned;
-        let labels = entry.label.is_some() && entry.label != existing.label;
-        if pins {
-            plan.summary.pinned += 1;
-        }
-        if labels {
-            plan.summary.labelled += 1;
-            plan.summary.relabelled += usize::from(existing.label.is_some());
-        }
-        if pins || labels {
-            let label = entry.label.clone().or_else(|| existing.label.clone());
-            plan.changes.push(RestoreChange::Update { id: existing.id, pinned: existing.pinned || pins, label });
+    for entry in &backup.entries {
+        match here_by_hash.get(&entry.hash) {
+            Some(existing) => plan_update(&mut plan, existing, entry),
+            None => missing.push(entry),
         }
     }
 
+    let loose = here.entries.iter().filter(|e| !kept.contains(&e.hash));
+    let (mut count, mut image_bytes) = loose.fold((0, 0), |(count, bytes), e| (count + 1, bytes + e.image_bytes));
     missing.sort_by(|a, b| b.used_at.cmp(&a.used_at).then(b.id.cmp(&a.id)));
     let oldest = now - retention.max_age_secs / 2;
     let mut additions = Vec::new();
     for entry in missing {
-        if !entry.pinned {
-            let too_many = unpinned >= retention.max_items;
+        if !kept.contains(&entry.hash) {
+            let too_many = count >= retention.max_items;
             let too_big = entry.image_bytes > 0 && image_bytes + entry.image_bytes > retention.max_image_bytes;
             if too_many || too_big {
                 plan.summary.left_out += 1;
                 continue;
             }
-            unpinned += 1;
+            count += 1;
             image_bytes += entry.image_bytes;
         }
         plan.summary.added += 1;
@@ -109,16 +120,65 @@ pub fn plan_restore(here: &[EntryState], backup: &[EntryState], retention: &Rete
         additions.push(RestoreChange::Add { backup_id: entry.id, used_at: entry.used_at.clamp(oldest, now) });
     }
     plan.changes.extend(additions.into_iter().rev());
+    plan_collections(&mut plan, here, backup);
     plan
+}
+
+/// The entries that no limit applies to.
+fn kept_hashes(history: &HistoryState) -> HashSet<[u8; 32]> {
+    let collected: HashSet<i64> = history.collections.iter().flat_map(|c| c.entries.iter().copied()).collect();
+    history.entries.iter().filter(|e| e.pinned || collected.contains(&e.id)).map(|e| e.hash).collect()
+}
+
+/// The pin and label that an entry already here gets from the backup.
+fn plan_update(plan: &mut RestorePlan, existing: &EntryState, entry: &EntryState) {
+    let pins = entry.pinned && !existing.pinned;
+    let labels = entry.label.is_some() && entry.label != existing.label;
+    plan.summary.pinned += usize::from(pins);
+    if labels {
+        plan.summary.labelled += 1;
+        plan.summary.relabelled += usize::from(existing.label.is_some());
+    }
+    if pins || labels {
+        let label = entry.label.clone().or_else(|| existing.label.clone());
+        plan.changes.push(RestoreChange::Update { id: existing.id, pinned: existing.pinned || pins, label });
+    }
+}
+
+fn plan_collections(plan: &mut RestorePlan, here: &HistoryState, backup: &HistoryState) {
+    let hashes = |history: &HistoryState| -> HashMap<i64, [u8; 32]> {
+        history.entries.iter().map(|e| (e.id, e.hash)).collect()
+    };
+    let (here_hashes, backup_hashes) = (hashes(here), hashes(backup));
+    for collection in &backup.collections {
+        let existing = here.collections.iter().find(|c| c.name.eq_ignore_ascii_case(&collection.name));
+        let name = existing.map_or(&collection.name, |c| &c.name);
+        if existing.is_none() {
+            plan.summary.collections += 1;
+            plan.changes.push(RestoreChange::AddCollection { name: name.clone() });
+        }
+        let inside: HashSet<&[u8; 32]> =
+            existing.into_iter().flat_map(|c| &c.entries).filter_map(|id| here_hashes.get(id)).collect();
+        for hash in collection.entries.iter().filter_map(|id| backup_hashes.get(id)).filter(|hash| !inside.contains(hash)) {
+            plan.summary.collected += usize::from(existing.is_some());
+            plan.changes.push(RestoreChange::Collect { collection: name.clone(), hash: *hash });
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EntryState, RestoreChange, RestoreSummary, plan_restore};
+    use super::{CollectionState, EntryState, HistoryState, RestoreChange, RestorePlan, RestoreSummary};
     use crate::Retention;
 
     const DAY: i64 = 24 * 60 * 60;
     const NOW: i64 = 1000 * DAY;
+
+    /// Without collections.
+    fn plan_restore(here: &[EntryState], backup: &[EntryState], retention: &Retention, now: i64) -> RestorePlan {
+        let history = |entries: &[EntryState]| HistoryState { entries: entries.into(), collections: vec![] };
+        super::plan_restore(&history(here), &history(backup), retention, now)
+    }
 
     fn entry(id: i64, content: u8) -> EntryState {
         EntryState { id, hash: [content; 32], pinned: false, label: None, used_at: NOW - id, image_bytes: 0 }
@@ -174,10 +234,47 @@ mod tests {
             .iter()
             .filter_map(|change| match change {
                 RestoreChange::Add { backup_id, .. } => Some(*backup_id),
-                RestoreChange::Update { .. } => None,
+                _ => None,
             })
             .collect();
         assert_eq!(added, [6, 4], "pinned ones always fit");
         assert_eq!(plan.summary, RestoreSummary { added: 2, added_images: 1, left_out: 2, ..Default::default() });
+    }
+
+    #[test]
+    fn collections_are_added_or_completed_and_their_entries_always_fit() {
+        let full = Retention { max_items: 0, ..Retention::default() };
+        let collection = |name: &str, entries: &[i64]| CollectionState { name: name.into(), entries: entries.into() };
+        let here = HistoryState {
+            entries: vec![entry(1, 1), entry(2, 2)],
+            collections: vec![collection("Brand", &[1]), collection("Mine", &[2])],
+        };
+        let backup = HistoryState {
+            entries: vec![entry(11, 1), entry(12, 2), entry(13, 3), entry(14, 4)],
+            collections: vec![collection("brand", &[13, 11, 12]), collection("New", &[13]), collection("Empty", &[])],
+        };
+        let plan = super::plan_restore(&here, &backup, &full, NOW);
+        let add = |name: &str| RestoreChange::AddCollection { name: name.into() };
+        let collect = |name: &str, content| RestoreChange::Collect { collection: name.into(), hash: [content; 32] };
+        assert_eq!(plan.changes, [
+            RestoreChange::Add { backup_id: 13, used_at: NOW - 13 },
+            collect("Brand", 3),
+            collect("Brand", 2),
+            add("New"),
+            collect("New", 3),
+            add("Empty"),
+        ]);
+        let summary = RestoreSummary { added: 1, collections: 2, collected: 2, left_out: 1, ..Default::default() };
+        assert_eq!(plan.summary, summary);
+        assert!(super::plan_restore(&backup, &backup, &full, NOW).summary.changes_nothing());
+    }
+
+    #[test]
+    fn entries_in_a_collection_take_no_room() {
+        let retention = Retention { max_items: 1, ..Retention::default() };
+        let collections = vec![CollectionState { name: "Mine".into(), entries: vec![1] }];
+        let here = HistoryState { entries: vec![entry(1, 1)], collections };
+        let backup = HistoryState { entries: vec![entry(12, 2)], collections: vec![] };
+        assert_eq!(super::plan_restore(&here, &backup, &retention, NOW).summary.added, 1);
     }
 }

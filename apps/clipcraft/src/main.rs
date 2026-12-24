@@ -11,6 +11,7 @@
 
 mod app_icon;
 mod backup;
+mod collections;
 mod files;
 mod instance;
 mod shortcuts;
@@ -400,8 +401,10 @@ impl ClipCraft {
     }
 
     fn reload(&mut self) {
-        match self.store.list() {
-            Ok(entries) => {
+        let loaded = self.store.list().and_then(|entries| Ok((entries, self.store.collections()?)));
+        match loaded {
+            Ok((entries, collections)) => {
+                self.panel.set_collections(collections);
                 self.panel.retain_thumbnails(&entries);
                 self.stack.retain(|id| entries.iter().any(|e| e.id == id));
                 self.entries = entries;
@@ -706,6 +709,16 @@ impl ClipCraft {
             PanelAction::SetLabel(id, label) => self.store.set_label(id, Some(&label)),
             PanelAction::Delete(id) => self.store.delete(id),
             PanelAction::ClearUnpinned => self.store.clear_unpinned().map(drop),
+            PanelAction::CreateCollection { name, entry } => self.create_collection(&name, entry),
+            PanelAction::RenameCollection(id, name) => self.store.rename_collection(id, &name),
+            PanelAction::DeleteCollection(id) => self.store.delete_collection(id),
+            PanelAction::SetCollected { collection, entry, collected } => {
+                self.store.set_collected(collection, entry, collected)
+            }
+            PanelAction::CopyPalette(id, format) => {
+                self.copy_palette(id, format);
+                Ok(())
+            }
             PanelAction::SetPaused(paused) => {
                 self.set_paused(paused);
                 Ok(())

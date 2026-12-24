@@ -34,6 +34,7 @@ pub(crate) enum Icon {
     Dropper,
     Document,
     Enter,
+    Folder,
 }
 
 impl Icon {
@@ -54,6 +55,7 @@ impl Icon {
             Icon::Dropper => ('\u{EF3C}', "●"),
             Icon::Document => ('\u{E8A5}', "▯"),
             Icon::Enter => ('\u{E751}', "⏎"),
+            Icon::Folder => ('\u{E8B7}', "▣"),
         }
     }
 

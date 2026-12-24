@@ -5,15 +5,20 @@
 //! [`PanelAction`]s; the app applies them to the store and the clipboard.
 
 mod cards;
+mod collections;
 mod list;
 mod preview;
 mod restore;
 pub mod theme;
 mod widgets;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use clipcraft_core::{ColorFormat, Entry, MAX_LABEL_CHARS, PasteStack, Settings, Shortcut, ShortcutAction, StartupState, Tab, TextAction, filter_entries};
+use clipcraft_core::{
+    Collection, ColorFormat, Entry, MAX_LABEL_CHARS, PaletteFormat, PasteStack, Settings, Shortcut, ShortcutAction,
+    StartupState, Tab, TextAction, filter_entries,
+};
+use collections::{Naming, NamingState};
 use egui::{
     Align, Button, Color32, CornerRadius, CursorIcon, Event, Frame, Key, Layout as EguiLayout, Margin, Modifiers, Popup,
     Rect, ResizeDirection, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -29,8 +34,11 @@ const STACK_KEY: &str = "Ctrl+Enter";
 
 pub(crate) const QUICK_KEYS: [Key; 9] =
     [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-/// The concepts show only these two tabs.
-const TABS: [Tab; 2] = [Tab::All, Tab::Pinned];
+const TABS: [Tab; 3] = [Tab::All, Tab::Pinned, Tab::Collection];
+/// Room kept for the search box and the ⋯ button beside Shelf's tabs.
+const SHELF_SEARCH: f32 = 250.0;
+/// Longest name of a tab, so one collection's cannot fill the row.
+const TAB_TEXT_WIDTH: f32 = 170.0;
 const FOOTER_HEIGHT: f32 = 46.0;
 /// Room for the hard shadow of themes that have one.
 const HARD_SHADOW: f32 = 7.0;
@@ -55,6 +63,15 @@ pub enum PanelAction {
     SetLabel(i64, String),
     Delete(i64),
     ClearUnpinned,
+    /// Create a collection that starts with the entry, if there is one.
+    CreateCollection { name: String, entry: Option<i64> },
+    RenameCollection(i64, String),
+    /// Delete a collection but not its entries.
+    DeleteCollection(i64),
+    /// Put the entry in the collection, or take it out.
+    SetCollected { collection: i64, entry: i64, collected: bool },
+    /// Copy the colours of a collection.
+    CopyPalette(i64, PaletteFormat),
     SetPaused(bool),
     SetTheme(ThemeId),
     SetSettings(Settings),
@@ -106,8 +123,8 @@ pub struct HistoryPanel {
     selected: usize,
     scroll_to_selected: bool,
     focus_search: bool,
-    /// The entry being labelled and the label typed so far.
-    renaming: Option<(i64, String)>,
+    /// What is being named and the name typed so far.
+    naming: NamingState,
     /// A problem to show above the list, such as a failed paste.
     status: Option<String>,
     /// Whether `status` is good news instead.
@@ -127,6 +144,9 @@ pub struct HistoryPanel {
     /// Labelled entries showing their original content until the panel is
     /// shown again.
     revealed: HashSet<i64>,
+    collections: Vec<Collection>,
+    /// The one the collections tab shows; always one of `collections`.
+    collection: Option<i64>,
     stack: PasteStack,
     /// The shortcut that pastes the stack's next entry, while it is taken.
     stack_shortcut: Option<String>,
@@ -139,9 +159,10 @@ pub(crate) struct Shared<'a, 's> {
     pub images: &'a mut Images,
     pub source: ImageSource<'s>,
     pub actions: &'a mut Vec<PanelAction>,
-    pub renaming: &'a mut Option<(i64, String)>,
+    pub naming: &'a mut NamingState,
     pub revealed: &'a mut HashSet<i64>,
     pub stack: &'a PasteStack,
+    pub collections: &'a [Collection],
     pub selected: usize,
     pub scroll_to_selected: bool,
     /// A click selects (and a double click pastes) instead of pasting.
@@ -181,7 +202,7 @@ impl Shared<'_, '_> {
 
     /// What an entry's menu changes.
     pub fn menu(&mut self) -> EntryMenu<'_> {
-        EntryMenu { actions: self.actions, renaming: self.renaming, revealed: self.revealed, stack: self.stack }
+        EntryMenu { actions: self.actions, naming: self.naming, revealed: self.revealed, stack: self.stack, collections: self.collections }
     }
 
     /// Whether the entry's label hides its content.
@@ -210,7 +231,7 @@ impl HistoryPanel {
         self.query.clear();
         self.tab = tab;
         self.selected = 0;
-        self.renaming = None;
+        self.naming = None;
         self.recording = None;
         self.revealed.clear();
         self.focus_search = true;
@@ -256,7 +277,7 @@ impl HistoryPanel {
     /// Asks whether to restore a backup, or goes back to the history.
     pub fn set_restore(&mut self, restore: Option<RestorePreview>) {
         if restore.is_some() {
-            self.renaming = None;
+            self.naming = None;
             self.recording = None;
         } else if self.restore.is_some() {
             self.focus_search = true;
@@ -279,7 +300,7 @@ impl HistoryPanel {
     /// Reports the next keys as the new shortcut of `action` instead of acting
     /// on them, until [`HistoryPanel::stop_recording`] or Esc.
     pub fn record_shortcut(&mut self, action: ShortcutAction) {
-        self.renaming = None;
+        self.naming = None;
         self.recording = Some((action, None));
     }
 
@@ -297,6 +318,36 @@ impl HistoryPanel {
     pub fn stop_recording(&mut self) {
         self.recording = None;
         self.focus_search = true;
+    }
+
+    /// Lists the collections. If the one shown is gone, the first is shown
+    /// instead, or all entries.
+    pub fn set_collections(&mut self, collections: Vec<Collection>) {
+        self.collections = collections;
+        if self.shown_collection().is_none() {
+            self.collection = self.collections.first().map(|c| c.id);
+            if self.tab == Tab::Collection {
+                self.tab = Tab::All;
+                self.selected = 0;
+            }
+        }
+    }
+
+    pub fn show_collection(&mut self, id: i64) {
+        self.collection = Some(id);
+        self.tab = Tab::Collection;
+        self.selected = 0;
+        self.scroll_to_selected = true;
+    }
+
+    fn shown_collection(&self) -> Option<&Collection> {
+        self.collections.iter().find(|c| Some(c.id) == self.collection)
+    }
+
+    /// The entries of the collection, in its order.
+    fn collected<'e>(collection: Option<&Collection>, entries: &'e [Entry]) -> Vec<&'e Entry> {
+        let by_id: HashMap<i64, &Entry> = entries.iter().map(|e| (e.id, e)).collect();
+        collection.into_iter().flat_map(|c| &c.entries).filter_map(|id| by_id.get(id).copied()).collect()
     }
 
     /// Shows the paste stack and the shortcut that pastes its next entry.
@@ -328,13 +379,17 @@ impl HistoryPanel {
             self.restore_page(ui, &look, paused, &mut actions);
             return actions;
         }
-        let visible = filter_entries(entries, self.tab, &self.query);
+        let visible = if self.tab == Tab::Collection {
+            filter_entries(Self::collected(self.shown_collection(), entries), self.tab, &self.query)
+        } else {
+            filter_entries(entries, self.tab, &self.query)
+        };
         self.selected = self.selected.min(visible.len().saturating_sub(1));
         let selected_id = visible.get(self.selected).map(|e| e.id);
         if let Some(action) = self.recording() {
             self.record_keys(ui, action, &mut actions);
-        } else if self.renaming.is_some() {
-            self.rename_keys(ui, &mut actions);
+        } else if self.naming.is_some() {
+            self.name_keys(ui, &mut actions);
         } else {
             self.list_keys(ui, look.layout, &visible, selected_id, &mut actions);
         }
@@ -347,14 +402,14 @@ impl HistoryPanel {
             .max_rect(Rect::from_min_max(body.min, egui::pos2(body.right(), footer_top - 4.0)))
             .layout(EguiLayout::top_down(Align::Min));
         ui.scope_builder(content, |ui| {
-            self.header(ui, &look, paused, &mut actions);
+            self.header(ui, &look, paused, entries, &mut actions);
             self.status_bar(ui, &look);
-            self.rename_bar(ui, &look);
+            self.name_bar(ui, &look);
             self.shortcut_bar(ui, &look, &mut actions);
             self.stack_bar(ui, &look, entries, &mut actions);
             let viewport = ui.available_rect_before_wrap().height();
             let fitted = if visible.is_empty() {
-                empty_state(ui, &look, &self.query, self.shortcut.as_deref());
+                empty_state(ui, &look, self.tab, &self.query, self.shortcut.as_deref());
                 let shared = self.shared(look, source, &mut actions);
                 f32::from(shared.settings.min_visible_items) * (list::min_row_height(ui, &shared) + look.row_gap)
             } else {
@@ -413,9 +468,10 @@ impl HistoryPanel {
             images: &mut self.images,
             source,
             actions,
-            renaming: &mut self.renaming,
+            naming: &mut self.naming,
             revealed: &mut self.revealed,
             stack: &self.stack,
+            collections: &self.collections,
             selected: self.selected,
             scroll_to_selected: self.scroll_to_selected,
             select_on_click: look.layout == Layout::Split,
@@ -495,7 +551,11 @@ impl HistoryPanel {
                 actions.push(PanelAction::CancelStack);
             }
             if input.consume_key(Modifiers::COMMAND, Key::Tab) {
-                self.tab = if self.tab == Tab::All { Tab::Pinned } else { Tab::All };
+                self.tab = match self.tab {
+                    Tab::All => Tab::Pinned,
+                    Tab::Pinned if self.collection.is_some() => Tab::Collection,
+                    _ => Tab::All,
+                };
                 self.selected = 0;
             }
             if input.consume_key(Modifiers::NONE, Key::Escape) {
@@ -536,7 +596,7 @@ impl HistoryPanel {
             }
             if input.consume_key(Modifiers::NONE, Key::F2) {
                 let label = visible[self.selected].label.clone().unwrap_or_default();
-                self.renaming = Some((id, label));
+                self.naming = Some((Naming::Label(id), label));
             }
         });
     }
@@ -565,15 +625,15 @@ impl HistoryPanel {
         })
     }
 
-    fn rename_keys(&mut self, ui: &mut Ui, actions: &mut Vec<PanelAction>) {
+    fn name_keys(&mut self, ui: &mut Ui, actions: &mut Vec<PanelAction>) {
         let (enter, escape) = ui.input_mut(|input| {
             (input.consume_key(Modifiers::NONE, Key::Enter), input.consume_key(Modifiers::NONE, Key::Escape))
         });
-        if enter && let Some((id, label)) = self.renaming.take() {
-            actions.push(PanelAction::SetLabel(id, label));
+        if enter && let Some((naming, name)) = self.naming.take() {
+            actions.push(naming.action(name));
         }
         if escape {
-            self.renaming = None;
+            self.naming = None;
         }
         if enter || escape {
             self.focus_search = true;
@@ -621,14 +681,14 @@ impl HistoryPanel {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, look: &Look, paused: bool, actions: &mut Vec<PanelAction>) {
+    fn header(&mut self, ui: &mut Ui, look: &Look, paused: bool, entries: &[Entry], actions: &mut Vec<PanelAction>) {
         if look.layout == Layout::Shelf {
             ui.horizontal(|ui| {
-                self.tabs_row(ui, look);
+                self.tabs_row(ui, look, entries, actions);
                 ui.with_layout(EguiLayout::right_to_left(Align::Center), |ui| {
                     let more = ui.add(icon_button(Icon::More, 16.0, look.text)).on_hover_text("More");
                     Popup::menu(&more).show(|ui| window_menu(ui, &self.menu_info(paused), actions));
-                    let width = (ui.available_width() * 0.62).clamp(200.0, 520.0);
+                    let width = (ui.available_width() * 0.62).clamp(200.0, 520.0).min(ui.available_width());
                     let row = EguiLayout::left_to_right(Align::Center);
                     ui.allocate_ui_with_layout(Vec2::new(width, 44.0), row, |ui| self.search(ui, look, paused, actions));
                 });
@@ -644,7 +704,7 @@ impl HistoryPanel {
         } else {
             ui.add_space(8.0);
         }
-        self.tabs_row(ui, look);
+        self.tabs_row(ui, look, entries, actions);
         if look.tabs_rule {
             rule(ui, look);
         }
@@ -692,7 +752,7 @@ impl HistoryPanel {
                             .font(search_font(look)),
                     );
                     let nothing_focused = ui.memory(|m| m.focused().is_none());
-                    if self.focus_search || (self.renaming.is_none() && nothing_focused) {
+                    if self.focus_search || (self.naming.is_none() && nothing_focused) {
                         edit.request_focus();
                         self.focus_search = false;
                     }
@@ -722,7 +782,9 @@ impl HistoryPanel {
         }
     }
 
-    fn tabs_row(&mut self, ui: &mut Ui, look: &Look) {
+    fn tabs_row(&mut self, ui: &mut Ui, look: &Look, entries: &[Entry], actions: &mut Vec<PanelAction>) {
+        let reserved = if look.layout == Layout::Shelf { SHELF_SEARCH } else { 0.0 };
+        let right = ui.max_rect().right() - reserved;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = match look.tabs {
                 TabStyle::Underline => 26.0,
@@ -732,17 +794,40 @@ impl HistoryPanel {
             ui.add_space(if look.tabs == TabStyle::Underline { 6.0 } else { 0.0 });
             for tab in TABS {
                 let selected = self.tab == tab;
-                let response = tab_button(ui, look, tab, selected);
+                let name = self.shown_collection().filter(|_| tab == Tab::Collection).map_or(tab.title(), |c| &c.name);
+                let room = right - ui.cursor().left();
+                let response = tab_button(ui, look, tab, name, selected, room);
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-                if response.clicked() && !selected {
+                if tab == Tab::Collection {
+                    self.collections_tab(&response, entries, actions);
+                } else if response.clicked() && !selected {
                     self.tab = tab;
                     self.selected = 0;
                     self.scroll_to_selected = true;
                 }
             }
         });
+    }
+
+    /// A click shows the collection shown last and opens the menu.
+    fn collections_tab(&mut self, response: &Response, entries: &[Entry], actions: &mut Vec<PanelAction>) {
+        if response.clicked()
+            && self.tab != Tab::Collection
+            && let Some(id) = self.collection
+        {
+            self.show_collection(id);
+        }
+        let shown = self.collections.iter().find(|c| Some(c.id) == self.collection);
+        let collected = if Popup::menu(response).is_open() { Self::collected(shown, entries) } else { Vec::new() };
+        let shown = shown.map(|collection| (collection, collected.as_slice()));
+        let naming = &mut self.naming;
+        let menu = Popup::menu(response).show(|ui| collections::tab_menu(ui, &self.collections, shown, naming, actions));
+        if let Some(id) = menu.and_then(|menu| menu.inner) {
+            self.show_collection(id);
+        }
+        response.clone().on_hover_text("Collections");
     }
 
     fn status_bar(&mut self, ui: &mut Ui, look: &Look) {
@@ -833,8 +918,9 @@ impl HistoryPanel {
         ui.add_space(6.0);
     }
 
-    fn rename_bar(&mut self, ui: &mut Ui, look: &Look) {
-        let Some((_, label)) = &mut self.renaming else { return };
+    fn name_bar(&mut self, ui: &mut Ui, look: &Look) {
+        let Some((naming, name)) = &mut self.naming else { return };
+        let icon = if matches!(naming, Naming::Label(_)) { Icon::Tag } else { Icon::Folder };
         let frame = Frame::new()
             .fill(look.input)
             .stroke(Stroke::new(1.0, look.accent))
@@ -842,10 +928,10 @@ impl HistoryPanel {
             .inner_margin(Margin::symmetric(12, 7));
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(Icon::Tag.text(14.0).color(look.accent));
-                let edit = egui::TextEdit::singleline(label)
+                ui.label(icon.text(14.0).color(look.accent));
+                let edit = egui::TextEdit::singleline(name)
                     .char_limit(MAX_LABEL_CHARS)
-                    .hint_text(RichText::new("Label · Enter to save · Esc to cancel").color(look.text_secondary))
+                    .hint_text(RichText::new(naming.hint()).color(look.text_secondary))
                     .frame(Frame::NONE)
                     .text_color(look.text)
                     .desired_width(f32::INFINITY);
@@ -883,10 +969,15 @@ fn search_font(look: &Look) -> egui::FontId {
     if look.heavy_titles { look.bold(look.search_size) } else { look.font(look.search_size) }
 }
 
-/// One tab in the theme's tab style.
-fn tab_button(ui: &mut Ui, look: &Look, tab: Tab, selected: bool) -> Response {
-    let icon = (tab == Tab::Pinned && look.pinned_tab_icon).then_some(Icon::Pin);
-    let title = if look.tabs == TabStyle::Bracket && selected { format!("[{}]", tab.title()) } else { tab.title().to_owned() };
+/// One tab in the theme's tab style. A name that needs more than `room` is cut,
+/// or left out beside an icon.
+fn tab_button(ui: &mut Ui, look: &Look, tab: Tab, name: &str, selected: bool, room: f32) -> Response {
+    let icon = match tab {
+        Tab::Pinned if look.pinned_tab_icon => Some(Icon::Pin),
+        Tab::Collection => Some(Icon::Folder),
+        _ => None,
+    };
+    let title = if look.tabs == TabStyle::Bracket && selected { format!("[{name}]") } else { name.to_owned() };
     let (font, padding) = match look.tabs {
         TabStyle::Underline if selected => (look.bold(16.0), Vec2::new(2.0, 6.0)),
         TabStyle::Underline => (look.font(16.0), Vec2::new(2.0, 6.0)),
@@ -901,7 +992,14 @@ fn tab_button(ui: &mut Ui, look: &Look, tab: Tab, selected: bool) -> Response {
         (false, false) if look.tabs == TabStyle::Underline => look.text_secondary,
         (false, false) => look.text,
     };
-    let galley = ui.painter().layout_job(icon_text(icon, &title, font, color));
+    let layout = |title: &str, room: f32| {
+        let mut job = icon_text(icon, title, font.clone(), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(1.0));
+        ui.painter().layout_job(job)
+    };
+    let text_room = (room - padding.x * 2.0).min(TAB_TEXT_WIDTH);
+    let least = font.size * 4.5;
+    let galley = if icon.is_some() && text_room < least { layout("", f32::INFINITY) } else { layout(&title, text_room) };
     let (rect, response) = ui.allocate_exact_size(galley.size() + padding * 2.0, Sense::click());
     let painter = ui.painter();
     match look.tabs {
@@ -1019,7 +1117,7 @@ fn window_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction>)
     if ui.button(pause).clicked() {
         actions.push(PanelAction::SetPaused(!info.paused));
     }
-    if ui.button("Clear unpinned items").clicked() {
+    if ui.button("Clear unpinned items").on_hover_text("Keeps entries in a collection.").clicked() {
         actions.push(PanelAction::ClearUnpinned);
     }
     ui.menu_button("Theme", |ui| theme_menu(ui, info.theme, actions));
@@ -1147,9 +1245,10 @@ fn fit_window_height(window: f32, viewport: f32, fitted: f32, (min, max): (f32, 
 /// What an entry's menu can change besides reporting actions.
 pub(crate) struct EntryMenu<'m> {
     pub actions: &'m mut Vec<PanelAction>,
-    pub renaming: &'m mut Option<(i64, String)>,
+    pub naming: &'m mut NamingState,
     pub revealed: &'m mut HashSet<i64>,
     pub stack: &'m PasteStack,
+    pub collections: &'m [Collection],
 }
 
 /// The actions for the entry's text, worked out once rather than in each frame
@@ -1169,8 +1268,8 @@ fn fitting_actions(ui: &Ui, entry: &Entry) -> Vec<TextAction> {
 
 pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
     ui.set_min_width(170.0);
-    // Tight rows, so the longest menu still fits the lowest window (Shelf).
-    ui.spacing_mut().item_spacing.y = 2.0;
+    // No gaps, so the longest menu still fits the lowest window (Shelf).
+    ui.spacing_mut().item_spacing.y = 0.0;
     if ui.add(Button::new("Paste").shortcut_text("Enter")).clicked() {
         menu.actions.push(PanelAction::Paste(entry.id));
     }
@@ -1200,8 +1299,9 @@ pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
     if ui.add(Button::new(pin).shortcut_text("Ctrl+P")).clicked() {
         menu.actions.push(PanelAction::TogglePin(entry.id));
     }
+    ui.menu_button("Collections", |ui| collections::entry_menu(ui, entry.id, menu.collections, menu.naming, menu.actions));
     if ui.add(Button::new("Edit label").shortcut_text("F2")).clicked() {
-        *menu.renaming = Some((entry.id, entry.label.clone().unwrap_or_default()));
+        *menu.naming = Some((Naming::Label(entry.id), entry.label.clone().unwrap_or_default()));
     }
     if entry.label.is_some() {
         let shown = menu.revealed.contains(&entry.id);
@@ -1214,7 +1314,6 @@ pub(crate) fn entry_menu(ui: &mut Ui, entry: &Entry, menu: &mut EntryMenu<'_>) {
         menu.actions.push(PanelAction::Delete(entry.id));
     }
 }
-
 
 /// Key hints along the bottom: keycaps in the Command theme, plain text in
 /// the Terminal theme.
@@ -1252,14 +1351,17 @@ fn footer(ui: &mut Ui, look: &Look, rect: Rect) {
     });
 }
 
-fn empty_state(ui: &mut Ui, look: &Look, query: &str, shortcut: Option<&str>) {
+fn empty_state(ui: &mut Ui, look: &Look, tab: Tab, query: &str, shortcut: Option<&str>) {
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
         ui.label(Icon::Clipboard.text(34.0).color(look.text_secondary));
         ui.add_space(4.0);
         let heading = |text: &str| RichText::new(text).font(look.bold(17.0)).color(look.text);
         let line = |text: String| RichText::new(text).font(look.font(14.0)).color(look.text_secondary);
-        if query.trim().is_empty() {
+        if query.trim().is_empty() && tab == Tab::Collection {
+            ui.label(heading("Nothing in this collection yet"));
+            ui.label(line("Open an entry's menu and choose Collections.".into()));
+        } else if query.trim().is_empty() {
             ui.label(heading("Nothing here yet"));
             ui.label(line("Copy text, a colour or an image and it shows up here.".into()));
             if let Some(shortcut) = shortcut {
@@ -1291,10 +1393,13 @@ fn resize_grip(ui: &mut Ui, window: Rect, look: &Look) {
 
 #[cfg(test)]
 mod tests {
-    use clipcraft_core::{Captured, ColorFormat, Entry, PasteStack, RestoreSummary, Shortcut, ShortcutAction, StartupState};
+    use clipcraft_core::{
+        Captured, Collection, ColorFormat, Entry, PaletteFormat, PasteStack, RestoreSummary, Shortcut, ShortcutAction,
+        StartupState, Tab,
+    };
     use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
-    use super::{HistoryPanel, PanelAction, RestorePreview, ShortcutInfo, ThemeId, fit_window_height, install_theme, window_menu};
+    use super::{HistoryPanel, Icon, PanelAction, RestorePreview, ShortcutInfo, ThemeId, fit_window_height, install_theme, window_menu};
 
     fn entry(text: &str) -> Entry {
         Entry {
@@ -1635,6 +1740,145 @@ mod tests {
         }
     }
 
+    /// Entries 1, 2 and 3; Brand holds 3 and 1, Ads nothing.
+    fn with_collections(theme: ThemeId) -> Headless {
+        let mut headless = with_stack(theme, &[]);
+        headless.entries[2].text = "#FF6842".into();
+        headless.entries[2].kind = clipcraft_core::EntryKind::Color;
+        let collection = |id, name: &str, entries: &[i64]| Collection { id, name: name.into(), entries: entries.into() };
+        headless.panel.set_collections(vec![collection(5, "Ads", &[]), collection(6, "Brand", &[3, 1])]);
+        headless.frames(vec![]);
+        headless
+    }
+
+    /// Opens the menu of the collections tab, found by its folder icon or name.
+    fn open_collections(headless: &mut Headless) -> Vec<(String, Rect)> {
+        let (_, texts) = headless.frames(vec![]);
+        let icon = Icon::Folder.as_str();
+        let tab = texts.iter().find(|(text, _)| text.starts_with(&icon)).expect("the collections tab").1;
+        assert!(headless.screen.contains_rect(tab), "the tab is cut off");
+        for (text, rect) in &texts {
+            assert!(!rect.shrink(1.0).intersects(tab) || *rect == tab, "the tab covers {text}");
+        }
+        let (_, mut texts) = headless.click(tab.center(), PointerButton::Primary);
+        texts.reverse();
+        texts
+    }
+
+    #[test]
+    fn every_theme_puts_an_entry_in_collections_and_takes_it_out() {
+        for theme in ThemeId::ALL {
+            for (name, collection, collected) in [("Ads", 5, true), ("Brand", 6, false)] {
+                let mut headless = with_collections(theme);
+                let menu = headless.open_menu("first");
+                let (_, mut texts) = headless.click(find_start(&menu, "Collections").center(), PointerButton::Primary);
+                texts.reverse();
+                let item = find(&texts, name);
+                assert!(headless.screen.contains_rect(item), "{theme:?}: {name} is cut off");
+                let (actions, _) = headless.click(item.center(), PointerButton::Primary);
+                assert_eq!(actions, [PanelAction::SetCollected { collection, entry: 1, collected }], "{theme:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_collection_is_named_and_starts_with_the_entry() {
+        for theme in ThemeId::ALL {
+            let mut headless = with_collections(theme);
+            let menu = headless.open_menu("first");
+            let (_, texts) = headless.click(find_start(&menu, "Collections").center(), PointerButton::Primary);
+            headless.click(find(&texts, "New collection…").center(), PointerButton::Primary);
+            headless.frames(vec![Event::Text("Logo".into())]);
+            let (actions, _) = headless.frames(vec![key(Key::Enter, Modifiers::NONE)]);
+            assert_eq!(actions, [PanelAction::CreateCollection { name: "Logo".into(), entry: Some(1) }], "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn every_theme_shows_a_collection_in_its_order_with_its_size() {
+        for theme in ThemeId::ALL {
+            let mut headless = with_collections(theme);
+            let texts = open_collections(&mut headless);
+            headless.click(find(&texts, "Brand").center(), PointerButton::Primary);
+            assert_eq!(headless.panel.tab(), Tab::Collection);
+            let (_, texts) = headless.frames(vec![]);
+            assert!(!texts.iter().any(|(text, _)| text == "second"), "{theme:?}: not in it");
+            assert_eq!(headless.frames(vec![key(Key::Num2, Modifiers::ALT)]).0, [PanelAction::Paste(1)], "{theme:?}");
+
+            let texts = open_collections(&mut headless);
+            find(&texts, "2 entries · 12 B");
+            for text in ["Ads", "Brand", "New collection…", "Rename…"] {
+                assert!(headless.screen.contains_rect(find(&texts, text)), "{theme:?}: {text} is cut off");
+            }
+            for format in PaletteFormat::ALL {
+                let mut headless = with_collections(theme);
+                headless.panel.show_collection(6);
+                let texts = open_collections(&mut headless);
+                let item = find(&texts, &format!("Copy as {}", format.name()));
+                let (actions, _) = headless.click(item.center(), PointerButton::Primary);
+                assert_eq!(actions, [PanelAction::CopyPalette(6, format)], "{theme:?}");
+            }
+            let (_, texts) = headless.click(find_start(&texts, "Delete collection").center(), PointerButton::Primary);
+            let item = find(&texts, "Delete, but keep its entries");
+            assert!(headless.screen.contains_rect(item), "{theme:?}: Delete is cut off");
+            let (actions, _) = headless.click(item.center(), PointerButton::Primary);
+            assert_eq!(actions, [PanelAction::DeleteCollection(6)], "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn a_collection_can_be_renamed_and_one_without_colours_exports_nothing() {
+        let mut headless = with_collections(ThemeId::default());
+        headless.panel.show_collection(5);
+        let texts = open_collections(&mut headless);
+        let copy = find(&texts, "Copy as CSS variables").center();
+        assert_eq!(headless.click(copy, PointerButton::Primary).0, []);
+        let texts = open_collections(&mut headless);
+        let texts = if texts.iter().any(|(text, _)| text == "Rename…") { texts } else { open_collections(&mut headless) };
+        headless.click(find(&texts, "Rename…").center(), PointerButton::Primary);
+        headless.frames(vec![key(Key::End, Modifiers::NONE), Event::Text("!".into())]);
+        let (actions, _) = headless.frames(vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(actions, [PanelAction::RenameCollection(5, "Ads!".into())]);
+    }
+
+    #[test]
+    fn ctrl_tab_reaches_collections_and_a_deleted_one_goes_back_to_all() {
+        let mut headless = with_collections(ThemeId::default());
+        let next = || vec![key(Key::Tab, Modifiers::COMMAND)];
+        let mut tabs = Vec::new();
+        for _ in 0..4 {
+            headless.frames(next());
+            tabs.push(headless.panel.tab());
+        }
+        assert_eq!(tabs, [Tab::Pinned, Tab::Collection, Tab::All, Tab::Pinned]);
+        headless.frames(next());
+        headless.panel.set_collections(vec![]);
+        assert_eq!(headless.panel.tab(), Tab::All);
+        headless.frames(next());
+        headless.frames(next());
+        assert_eq!(headless.panel.tab(), Tab::All, "skipped while there are none");
+    }
+
+    #[test]
+    fn long_names_and_many_collections_still_fit() {
+        for theme in ThemeId::ALL {
+            let mut headless = with_collections(theme);
+            let name = |id: i64| format!("{id} A collection with quite a long name for such a small window");
+            let many = (0..40).map(|id| Collection { id, name: name(id), entries: vec![1] }).collect();
+            headless.panel.set_collections(many);
+            headless.panel.show_collection(0);
+            let texts = open_collections(&mut headless);
+            for text in ["New collection…", "1 entry · 5 B", "Rename…"] {
+                assert!(headless.screen.contains_rect(find(&texts, text)), "{theme:?}: {text} is cut off");
+            }
+        }
+    }
+
+    fn find_start(texts: &[(String, Rect)], wanted: &str) -> Rect {
+        let found = texts.iter().find(|(text, _)| text.starts_with(wanted));
+        found.unwrap_or_else(|| panic!("{wanted:?} is not among {texts:?}")).1
+    }
+
     #[test]
     fn enter_click_and_quick_keys_paste_a_colour_as_copied() {
         for theme in ThemeId::ALL {
@@ -1766,7 +2010,7 @@ mod tests {
 
     #[test]
     fn every_theme_asks_before_restoring_and_pastes_nothing_meanwhile() {
-        let summary = RestoreSummary { added: 12, added_images: 3, pinned: 1, labelled: 4, relabelled: 2, left_out: 5 };
+        let summary = RestoreSummary { added: 12, added_images: 3, pinned: 1, labelled: 4, relabelled: 2, left_out: 5, ..Default::default() };
         let preview = RestorePreview {
             file: "ClipCraft 2026-12-24.clipcraft".into(),
             made: "2026-12-24".into(),
