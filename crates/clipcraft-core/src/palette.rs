@@ -2,10 +2,7 @@
 
 use std::collections::HashSet;
 
-use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
-
-use crate::{ColorFormat, Entry};
+use crate::{ColorFormat, Entry, fold};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteFormat {
@@ -71,9 +68,7 @@ fn named_colors<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<(String
 /// "Đỏ đậm (nền)" as `do-dam-nen`: plain letters and digits only, as class
 /// names need them.
 fn slug(label: &str) -> String {
-    let plain = label.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase);
-    let plain: String = plain.map(|c| if c == 'đ' { 'd' } else { c }).collect();
-    plain.split(|c: char| !c.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-")
+    fold(label).split(|c: char| !c.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-")
 }
 
 #[cfg(test)]
@@ -92,6 +87,7 @@ mod tests {
             used_at: 0,
             image: None,
             rich: false,
+            image_text: String::new(),
         }
     }
 

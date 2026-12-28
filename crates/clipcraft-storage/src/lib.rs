@@ -3,16 +3,18 @@
 
 mod backup;
 mod collections;
+mod image_texts;
 
 use std::io::Cursor;
 use std::path::Path;
 
-use clipcraft_core::{Captured, Entry, EntryKind, ImageMeta, PruneCandidate, Retention, RgbaImage, limit_label};
+use clipcraft_core::{Captured, Entry, EntryKind, ImageMeta, PruneCandidate, Retention, RgbaImage, fold, limit_label};
 use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage as Buffer};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub use backup::{Backup, BackupInfo, replace_file};
+pub use image_texts::UnreadImage;
 
 /// Longest side of a stored thumbnail, in pixels.
 pub const THUMBNAIL_SIZE: u32 = 400;
@@ -79,18 +81,24 @@ CREATE TABLE IF NOT EXISTS collection_entries (
     PRIMARY KEY (collection_id, entry_id)
 );
 CREATE INDEX IF NOT EXISTS collection_entries_entry ON collection_entries (entry_id);
+CREATE TABLE IF NOT EXISTS image_texts (
+    entry_id INTEGER PRIMARY KEY REFERENCES entries (id) ON DELETE CASCADE,
+    private INTEGER NOT NULL,
+    text TEXT
+);
 ";
 
 /// Version 2 added the `html` column for formatted text, version 3 the
 /// `restored` column for entries a restore added that were not used since,
-/// version 4 the collections.
-const SCHEMA_VERSION: i64 = 4;
+/// version 4 the collections, version 5 the text in images.
+const SCHEMA_VERSION: i64 = 5;
 
 /// Holds for entries that no limit applies to.
 const KEPT: &str = "(pinned OR id IN (SELECT entry_id FROM collection_entries))";
 
 const ENTRY_COLUMNS: &str =
-    "id, kind, text, label, pinned, created_at, used_at, width, height, length(png), html IS NOT NULL";
+    "id, kind, text, label, pinned, created_at, used_at, width, height, length(png), html IS NOT NULL, \
+     (SELECT image_texts.text FROM image_texts WHERE entry_id = entries.id)";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
@@ -114,6 +122,16 @@ impl Store {
     /// Adds captured content, or moves the identical existing entry to the
     /// top. Returns the entry's id.
     pub fn record(&self, captured: &Captured, now: i64) -> Result<i64> {
+        self.record_as(captured, false, now)
+    }
+
+    /// Like [`Store::record`], for content that another app marked as private
+    /// and the user keeps all the same. The text in such an image is never read.
+    pub fn record_private(&self, captured: &Captured, now: i64) -> Result<i64> {
+        self.record_as(captured, true, now)
+    }
+
+    fn record_as(&self, captured: &Captured, private: bool, now: i64) -> Result<i64> {
         let hash = captured.content_hash();
         let existing: Option<i64> =
             self.db.query_row("SELECT id FROM entries WHERE hash = ?1", [&hash[..]], |row| row.get(0)).optional()?;
@@ -123,7 +141,9 @@ impl Store {
         };
         if let Some(id) = existing {
             self.touch(id, now)?;
-            if !matches!(captured, Captured::Image(_)) {
+            if matches!(captured, Captured::Image(_)) {
+                self.note_image(id, private)?;
+            } else {
                 self.db.execute("UPDATE entries SET html = ?2 WHERE id = ?1", params![id, html])?;
             }
             return Ok(id);
@@ -143,6 +163,9 @@ impl Store {
                      VALUES (?1, '', ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
                     params![kind, &hash[..], now, image.width, image.height, png, thumb],
                 )?;
+                let id = self.db.last_insert_rowid();
+                self.note_image(id, private)?;
+                return Ok(id);
             }
         }
         Ok(self.db.last_insert_rowid())
@@ -285,6 +308,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Entry>> {
         used_at: row.get(6)?,
         image,
         rich: row.get(10)?,
+        image_text: row.get::<_, Option<String>>(11)?.as_deref().map(fold).unwrap_or_default(),
     }))
 }
 

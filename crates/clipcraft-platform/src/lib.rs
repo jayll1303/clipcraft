@@ -67,9 +67,10 @@ impl SystemClipboard {
     }
 
     /// Calls `on_capture` from a background thread for each new clipboard
-    /// content that is not marked private. Content already on the clipboard
+    /// content that may be kept, and whether it is marked private all the same;
+    /// see [`SystemClipboard::set_include_browser_private`]. Content already on the clipboard
     /// at start is skipped.
-    pub fn watch(&self, mut on_capture: impl FnMut(Captured) + Send + 'static) {
+    pub fn watch(&self, mut on_capture: impl FnMut(Captured, bool) + Send + 'static) {
         let this = self.clone();
         *this.lock_last_seen() = marker::current();
         thread::Builder::new()
@@ -77,8 +78,8 @@ impl SystemClipboard {
             .spawn(move || {
                 loop {
                     thread::sleep(POLL_INTERVAL);
-                    if let Some(captured) = this.poll() {
-                        on_capture(captured);
+                    if let Some((captured, private)) = this.poll() {
+                        on_capture(captured, private);
                     }
                 }
             })
@@ -89,7 +90,7 @@ impl SystemClipboard {
         self.last_seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn poll(&self) -> Option<Captured> {
+    fn poll(&self) -> Option<(Captured, bool)> {
         let mut last_seen = self.lock_last_seen();
         let current = marker::current()?;
         if *last_seen == Some(current) {
@@ -99,17 +100,18 @@ impl SystemClipboard {
             *last_seen = Some(current);
             return None;
         }
-        match marker::privacy(self.include_browser_private.load(Ordering::Relaxed)) {
+        let private = match marker::privacy(self.include_browser_private.load(Ordering::Relaxed)) {
             marker::Privacy::Busy => return None,
             marker::Privacy::Private => {
                 *last_seen = Some(current);
                 return None;
             }
-            marker::Privacy::Allowed => {}
-        }
+            marker::Privacy::Allowed => false,
+            marker::Privacy::KeptPrivate => true,
+        };
         let captured = read_content();
         *last_seen = Some(current);
-        captured
+        Some((captured?, private))
     }
 
     /// Puts `content` on the clipboard without capturing it as new.

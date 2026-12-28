@@ -14,6 +14,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
 
 use crate::collections::read_collections;
+use crate::image_texts::{has_image_texts, image_text_of};
 use crate::{Result, SCHEMA_VERSION, Store, StoreError, clean_label};
 
 /// What a backup holds besides the history.
@@ -71,6 +72,7 @@ impl Backup {
         }
         check_entries(&db)?;
         check_collections(&db)?;
+        check_image_texts(&db)?;
         Ok(Backup { db, path: path.to_owned(), info })
     }
 }
@@ -163,6 +165,9 @@ impl Store {
                 entry.html,
             ],
         )?;
+        if let Some(row) = image_text_of(&backup.db, id)? {
+            self.add_image_text(self.db.last_insert_rowid(), &row)?;
+        }
         Ok(())
     }
 
@@ -315,6 +320,20 @@ fn check_collections(db: &Connection) -> Result<()> {
     }
 }
 
+/// Refuses a table that a restore could not read.
+fn check_image_texts(db: &Connection) -> Result<()> {
+    if !has_image_texts(db)? {
+        return Ok(());
+    }
+    let mut statement = db.prepare("SELECT entry_id, private, text FROM image_texts").map_err(damaged)?;
+    let mut rows = statement.query([]).map_err(damaged)?;
+    while let Some(row) = rows.next().map_err(damaged)? {
+        let read = (row.get::<_, i64>(0), row.get::<_, bool>(1), row.get::<_, Option<String>>(2));
+        read.0.and(read.1).and(read.2).map_err(damaged)?;
+    }
+    Ok(())
+}
+
 /// Anything SQLite could not read as expected, except when the disk failed.
 fn damaged(e: rusqlite::Error) -> StoreError {
     match e.sqlite_error_code() {
@@ -393,6 +412,7 @@ mod tests {
         store.set_pinned(ids[1], true).unwrap();
         store.set_label(ids[1], Some("Đậm")).unwrap();
         store.set_pinned(ids[3], true).unwrap();
+        store.set_image_text(&picture().content_hash(), Some("Ảnh chụp")).unwrap();
         let brand = store.create_collection("Brand", NOW).unwrap();
         store.set_collected(brand, ids[2], true).unwrap();
         store.set_collected(brand, ids[1], true).unwrap();
@@ -527,6 +547,24 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_keeps_which_images_may_be_read() {
+        let folder = Folder::new("backup-private-image");
+        let path = folder.0.join("a.clipcraft");
+        let store = Store::open_in_memory().unwrap();
+        store.record_private(&picture(), NOW).unwrap();
+        store.back_up(&path, &info()).unwrap();
+        let fresh = Store::open_in_memory().unwrap();
+        restore(&fresh, &Backup::open(&path).unwrap());
+        assert_eq!(fresh.next_unread_image().unwrap(), None, "still private");
+
+        // From before images were read, when the mark was not kept.
+        forge(&path, "DROP TABLE image_texts; PRAGMA user_version = 4;");
+        let fresh = Store::open_in_memory().unwrap();
+        assert_eq!(restore(&fresh, &Backup::open(&path).unwrap()).added, 1);
+        assert_eq!(fresh.next_unread_image().unwrap(), None);
+    }
+
+    #[test]
     fn content_the_history_would_not_hold_is_refused() {
         let folder = Folder::new("backup-forged");
         let path = folder.0.join("a.clipcraft");
@@ -548,6 +586,8 @@ mod tests {
             "ALTER TABLE collections RENAME TO other; CREATE TABLE collections AS SELECT * FROM other;
              INSERT INTO collections SELECT id + 1, upper(name), created_at FROM other;",
             "DROP TABLE collection_entries",
+            "UPDATE image_texts SET text = x'00'",
+            "UPDATE image_texts SET private = 'no'",
             // The same entry twice, which the history itself does not allow.
             "CREATE TABLE copy AS SELECT * FROM entries; DROP TABLE entries; ALTER TABLE copy RENAME TO entries;
              INSERT INTO entries SELECT * FROM entries; UPDATE entries SET id = rowid;",

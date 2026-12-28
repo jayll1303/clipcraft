@@ -30,6 +30,8 @@ pub struct Settings {
     /// Keep Chrome and Edge copies that are marked only as "not for
     /// clipboard history", such as copies from private windows.
     pub include_browser_private: bool,
+    /// Read the text in copied images, so that search finds it.
+    pub read_images: bool,
     /// Win+V opens ClipCraft instead of Windows' clipboard panel while
     /// ClipCraft runs.
     pub win_v: bool,
@@ -52,6 +54,7 @@ impl Default for Settings {
             max_visible_items: 0,
             content_scale: 100,
             include_browser_private: false,
+            read_images: true,
             win_v: false,
             open_shortcut: ShortcutAction::OpenWindow.default_shortcut(),
             pinned_shortcut: ShortcutAction::OpenPinned.default_shortcut(),
@@ -79,6 +82,7 @@ impl Settings {
                 "max_visible_items" => set(&mut settings.max_visible_items, value.parse().ok()),
                 "content_scale" => set(&mut settings.content_scale, value.parse().ok()),
                 "include_browser_private" => set(&mut settings.include_browser_private, parse_bool(value)),
+                "read_images" => set(&mut settings.read_images, parse_bool(value)),
                 "win_v" => set(&mut settings.win_v, parse_bool(value)),
                 "open_shortcut" => set(&mut settings.open_shortcut, Shortcut::parse(value)),
                 "pinned_shortcut" => set(&mut settings.pinned_shortcut, Shortcut::parse(value)),
@@ -96,7 +100,7 @@ impl Settings {
     pub fn to_text(&self) -> String {
         let mut text = format!(
             "quick_paste = {}\nmin_text_lines = {}\nmax_text_lines = {}\nmin_visible_items = {}\n\
-             max_visible_items = {}\ncontent_scale = {}\ninclude_browser_private = {}\nwin_v = {}\n\
+             max_visible_items = {}\ncontent_scale = {}\ninclude_browser_private = {}\nread_images = {}\nwin_v = {}\n\
              open_shortcut = {}\npinned_shortcut = {}\nnext_shortcut = {}\n",
             self.quick_paste,
             self.min_text_lines,
@@ -105,6 +109,7 @@ impl Settings {
             self.max_visible_items,
             self.content_scale,
             self.include_browser_private,
+            self.read_images,
             self.win_v,
             self.open_shortcut.to_text(),
             self.pinned_shortcut.to_text(),
@@ -184,6 +189,7 @@ mod tests {
             max_visible_items: 8,
             content_scale: 125,
             include_browser_private: true,
+            read_images: false,
             win_v: true,
             open_shortcut: Shortcut::parse("ctrl+shift+KeyV").unwrap(),
             pinned_shortcut: Shortcut::parse("super+alt+KeyP").unwrap(),

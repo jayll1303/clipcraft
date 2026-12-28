@@ -141,6 +141,9 @@ pub struct Entry {
     /// The text was copied with formatting (HTML), so it can also be pasted
     /// as plain text.
     pub rich: bool,
+    /// The words read in an image, as [`crate::fold`] leaves them. Only for
+    /// search.
+    pub image_text: String,
 }
 
 impl Entry {
@@ -205,6 +208,7 @@ mod tests {
             used_at: 0,
             image: None,
             rich: false,
+            image_text: String::new(),
         }
     }
 

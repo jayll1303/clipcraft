@@ -386,6 +386,7 @@ mod tests {
             used_at: 0,
             image: None,
             rich: false,
+            image_text: String::new(),
         }
     }
 

@@ -88,6 +88,7 @@ impl ClipCraft {
         }
         self.show_shortcuts();
         self.reload();
+        self.read_next_image();
     }
 }
 
