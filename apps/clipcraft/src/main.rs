@@ -1087,6 +1087,25 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "writes the system clipboard; run it in a session or window station of its own"]
+    fn a_copy_in_another_app_is_captured() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner);
+        let clipboard = SystemClipboard::new();
+        let (sender, captured) = channel();
+        clipboard.watch(move |content, private| drop(sender.send((content, private))));
+        let next = || captured.recv_timeout(std::time::Duration::from_secs(20)).expect("the copy");
+        let mut other = arboard::Clipboard::new().unwrap();
+        other.set_text("copied elsewhere").unwrap();
+        assert_eq!(next(), (Captured::Text("copied elsewhere".into()), false));
+        let rgba = [255, 0, 0, 255, 0, 0, 255, 255];
+        other.set_image(arboard::ImageData { width: 2, height: 1, bytes: rgba[..].into() }).unwrap();
+        let image = clipcraft_core::RgbaImage { width: 2, height: 1, rgba: rgba.into() };
+        assert_eq!(next(), (Captured::Image(image), false));
+        // Its thread lives on, but leaves the clipboard to the other tests.
+        clipboard.set_paused(true);
+    }
+
+    #[test]
+    #[ignore = "writes the system clipboard; run it in a session or window station of its own"]
     fn each_press_puts_the_next_entry_on_the_clipboard() {
         let _turn = CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner);
         let ctx = Context::default();

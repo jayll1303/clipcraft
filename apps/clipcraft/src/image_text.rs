@@ -1,7 +1,7 @@
 //! Reading the text in copied images, one at a time on a thread of its own, so
 //! that copying and the window never wait for it.
 
-use std::thread;
+use std::{panic, thread};
 
 use crate::{AppEvent, ClipCraft};
 
@@ -29,7 +29,11 @@ impl ClipCraft {
         }
         self.reading_image = Some(image.hash);
         let (read_image, sender) = (self.read_image, self.sender.clone());
-        thread::spawn(move || sender.send(AppEvent::ImageRead(image.hash, read_image(&image.png))));
+        thread::spawn(move || {
+            // Without an answer, no other image would be read until a restart.
+            let text = panic::catch_unwind(|| read_image(&image.png)).unwrap_or_else(|_| Err("reading it failed".into()));
+            sender.send(AppEvent::ImageRead(image.hash, text));
+        });
     }
 
     pub(crate) fn image_read(&mut self, hash: [u8; 32], text: Result<String, String>) {
@@ -178,6 +182,26 @@ mod tests {
         turn(&mut app, &ctx, true);
         finish(&mut app, &ctx, &events);
         assert_eq!(texts(&app), ["text", "text"], "reads what was copied meanwhile");
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_panic_while_reading_does_not_stop_the_images_after_it() {
+        let ctx = Context::default();
+        let (mut app, dir) = hidden_app(&ctx, "ocr-panic");
+        app.read_image = |png| {
+            let shade = image::load_from_memory(png).unwrap().to_rgba8().get_pixel(0, 0).0[0];
+            assert_ne!(shade, 1, "expected by this test");
+            Ok("after".into())
+        };
+        let events = events(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![AppEvent::Captured(dot(1)), AppEvent::Captured(dot(2))]);
+        finish(&mut app, &ctx, &events);
+        let mut read = texts(&app);
+        read.sort_unstable();
+        assert_eq!(read, ["", "after"]);
+        assert_eq!(app.store.next_unread_image().unwrap(), None, "the bad one is not tried again");
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }

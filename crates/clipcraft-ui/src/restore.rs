@@ -27,8 +27,17 @@ impl RestorePreview {
 
     /// One sentence for each thing that happens to the history.
     fn history(&self) -> Vec<String> {
-        let RestoreSummary { added, added_images, pinned, labelled, relabelled, collections, collected, left_out } =
-            self.summary;
+        let RestoreSummary {
+            added,
+            added_images,
+            pinned,
+            labelled,
+            relabelled,
+            made_private,
+            collections,
+            collected,
+            left_out,
+        } = self.summary;
         let mut lines = Vec::new();
         if added > 0 {
             let images = if added_images > 0 { format!(", {added_images} of them images") } else { String::new() };
@@ -40,6 +49,10 @@ impl RestorePreview {
         if labelled > 0 {
             let replaced = if relabelled > 0 { format!(", replacing {relabelled} of your labels") } else { String::new() };
             lines.push(format!("Labels {} you already have{replaced}.", entries(labelled)));
+        }
+        if made_private > 0 {
+            let images = if made_private == 1 { "1 image".to_owned() } else { format!("{made_private} images") };
+            lines.push(format!("Marks {images} you already have as private, so their text is not searched."));
         }
         if collections > 0 {
             lines.push(if collections == 1 { "Adds 1 collection.".to_owned() } else { format!("Adds {collections} collections.") });
@@ -178,11 +191,12 @@ mod tests {
     fn the_history_part_says_only_what_happens() {
         let history = |summary| RestorePreview { summary, ..RestorePreview::default() }.history();
         assert_eq!(history(RestoreSummary::default()), ["Your history stays as it is."]);
-        let all = RestoreSummary { added: 12, added_images: 3, pinned: 1, labelled: 4, relabelled: 2, collections: 1, collected: 3, left_out: 5 };
+        let all = RestoreSummary { added: 12, added_images: 3, pinned: 1, labelled: 4, relabelled: 2, made_private: 1, collections: 1, collected: 3, left_out: 5 };
         assert_eq!(history(all), [
             "Adds 12 entries, 3 of them images.",
             "Pins 1 entry you already have.",
             "Labels 4 entries you already have, replacing 2 of your labels.",
+            "Marks 1 image you already have as private, so their text is not searched.",
             "Adds 1 collection.",
             "Puts 3 entries in collections you already have.",
             "Leaves out 5 entries: the history has no room for more.",

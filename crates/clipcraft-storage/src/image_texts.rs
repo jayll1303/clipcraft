@@ -22,9 +22,11 @@ impl Store {
     /// The most recent image whose text was not read yet. Leaves out images
     /// marked private and those from before the mark was kept.
     pub fn next_unread_image(&self) -> Result<Option<UnreadImage>> {
-        let sql = "SELECT hash, png FROM image_texts JOIN entries ON id = entry_id
-                   WHERE NOT private AND image_texts.text IS NULL AND png IS NOT NULL
-                   ORDER BY used_at DESC, id DESC LIMIT 1";
+        // Chosen first: sorting rows that hold the PNG would load every one.
+        let sql = "SELECT hash, png FROM entries WHERE id = (
+                       SELECT id FROM image_texts JOIN entries ON id = entry_id
+                       WHERE NOT private AND image_texts.text IS NULL AND png IS NOT NULL
+                       ORDER BY used_at DESC, id DESC LIMIT 1)";
         let read = |row: &rusqlite::Row<'_>| Ok(UnreadImage { hash: row.get(0)?, png: row.get(1)? });
         Ok(self.db.query_row(sql, [], read).optional()?)
     }

@@ -127,6 +127,7 @@ impl Store {
                     self.set_pinned(*id, *pinned)?;
                     self.set_label(*id, label.as_deref())?;
                 }
+                RestoreChange::MarkPrivate { id } => self.note_image(*id, true)?,
                 RestoreChange::AddCollection { name } => {
                     self.create_collection(name, now)?;
                 }
@@ -343,8 +344,16 @@ fn damaged(e: rusqlite::Error) -> StoreError {
 }
 
 fn state(db: &Connection) -> Result<HistoryState> {
-    let sql = "SELECT id, hash, pinned, label, used_at, coalesce(length(png), 0) FROM entries ORDER BY used_at DESC, id DESC";
-    let mut statement = db.prepare(sql)?;
+    let private = if has_image_texts(db)? {
+        "png IS NOT NULL AND coalesce((SELECT private FROM image_texts WHERE entry_id = entries.id), 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT id, hash, pinned, label, used_at, coalesce(length(png), 0), {private}
+         FROM entries ORDER BY used_at DESC, id DESC"
+    );
+    let mut statement = db.prepare(&sql)?;
     let rows = statement.query_map([], |row| {
         Ok(EntryState {
             id: row.get(0)?,
@@ -353,6 +362,7 @@ fn state(db: &Connection) -> Result<HistoryState> {
             label: row.get::<_, Option<String>>(3)?.as_deref().and_then(clean_label).map(str::to_owned),
             used_at: row.get(4)?,
             image_bytes: row.get::<_, i64>(5)?.max(0).unsigned_abs(),
+            private: row.get(6)?,
         })
     })?;
     let entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -556,6 +566,16 @@ mod tests {
         let fresh = Store::open_in_memory().unwrap();
         restore(&fresh, &Backup::open(&path).unwrap());
         assert_eq!(fresh.next_unread_image().unwrap(), None, "still private");
+
+        // Already here, but copied without the mark and read.
+        let read = Store::open_in_memory().unwrap();
+        read.record(&picture(), NOW).unwrap();
+        read.set_image_text(&picture().content_hash(), Some("secret")).unwrap();
+        let backup = Backup::open(&path).unwrap();
+        assert_eq!(restore(&read, &backup), RestoreSummary { made_private: 1, ..Default::default() });
+        assert_eq!(read.list().unwrap()[0].image_text, "");
+        assert_eq!(read.next_unread_image().unwrap(), None);
+        assert!(restore(&read, &backup).changes_nothing(), "a second time");
 
         // From before images were read, when the mark was not kept.
         forge(&path, "DROP TABLE image_texts; PRAGMA user_version = 4;");

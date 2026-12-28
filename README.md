@@ -168,7 +168,8 @@ so after you copied it. The image itself does not change.
 - **On your computer.** The text is read by [Tesseract](https://github.com/tesseract-ocr/tesseract),
   which is part of `clipcraft.exe`. Nothing is downloaded or sent.
 - **Languages.** Vietnamese and English. Accents and case do not matter: `hoa don`
-  finds "Hoá đơn". Small, blurred or handwritten text may be misread.
+  finds "Hoá đơn". Small, blurred or handwritten text may be misread, and images above
+  20 megapixels are not read.
 - **In the background.** Images are read one at a time, and copying does not wait
   for it.
 - **Private copies** are never read, not even those kept by "Keep Chrome and Edge

@@ -3,7 +3,7 @@
 
 use std::io::Cursor;
 
-use clipcraft_ocr::read_text;
+use clipcraft_ocr::{MAX_PIXELS, OcrError, read_text};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
 const LIGHT: &[u8] = include_bytes!("images/vietnamese-light.png");
@@ -58,6 +58,26 @@ fn reads_text_on_a_transparent_background() {
 fn a_picture_without_text_has_none() {
     assert_eq!(read_text(&png(RgbaImage::from_pixel(300, 200, Rgba([90, 140, 200, 255])))).unwrap(), "");
     assert_eq!(read_text(&png(RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255])))).unwrap(), "");
+}
+
+#[test]
+fn a_huge_picture_is_refused_before_it_is_loaded() {
+    let mut huge = png(RgbaImage::new(1, 1));
+    // Only the header says so: width and height follow "IHDR".
+    let (width, height) = (8192_u32, 8192_u32);
+    assert!(u64::from(width) * u64::from(height) > MAX_PIXELS);
+    huge[16..20].copy_from_slice(&width.to_be_bytes());
+    huge[20..24].copy_from_slice(&height.to_be_bytes());
+    let checksum = crc32(&huge[12..29]);
+    huge[29..33].copy_from_slice(&checksum.to_be_bytes());
+    assert!(matches!(read_text(&huge), Err(OcrError::TooLarge)));
+}
+
+/// The checksum of a PNG chunk.
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(u32::MAX, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 })
+    })
 }
 
 #[test]
