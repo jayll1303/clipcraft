@@ -1,6 +1,8 @@
+# tesseract-rs looks for "<name>.lib" and rustc for "lib<name>.a".
 function(clipcraft_name_library target name)
   if(TARGET ${target})
     set_target_properties(${target} PROPERTIES PREFIX "" OUTPUT_NAME "${name}" SUFFIX ".lib")
+    install(FILES "$<TARGET_FILE:${target}>" DESTINATION lib RENAME "lib${name}.a")
   endif()
 endfunction()
 
