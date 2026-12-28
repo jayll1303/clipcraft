@@ -26,6 +26,8 @@ images, pasted back from a keyboard-first window. Written in Rust with egui.
   by one without reopening the window.
 - Search-as-you-type, tabs for All, Pinned and a collection, pinning, labels and
   deletion. A label hides the entry's content until you choose Show original.
+- [Finds images by the text in them](#text-in-images), Vietnamese included, read on
+  your computer.
 - Quick paste with `Alt+1`–`Alt+9`, or `Enter` on the selected entry.
 - The Win+V Panel Tweaks settings: text lines per entry, fitting the window
   to a number of entries, content size, quick-paste on or off, and Chrome/Edge
@@ -63,7 +65,9 @@ installer: run `clipcraft.exe` from any folder.
 
 ## Run from source
 
-Requires Rust 1.95 or newer.
+Requires Rust 1.95 or newer, CMake and a C++ compiler (both come with Visual
+Studio's "Desktop development with C++"). The first build downloads the sources of
+Tesseract and Leptonica and compiles them, which takes a few minutes.
 
 ```powershell
 cargo run -p clipcraft              # window opens
@@ -78,7 +82,7 @@ cargo build --release -p clipcraft  # target/release/clipcraft.exe
 | `Ctrl+Alt+V` | Show or hide the window; [can be changed](#changing-shortcuts) |
 | `Ctrl+Alt+Shift+V` | Show the window on the Pinned tab; [can be changed](#changing-shortcuts) |
 | `Win+V` | Show or hide the window, once Settings › Open ClipCraft with Win+V is on |
-| Type, `Ctrl+F` | Search text and labels |
+| Type, `Ctrl+F` | Search text, labels and the text in images |
 | `↑` `↓` (`←` `→` in card themes), `Enter` | Select, paste |
 | `Shift+Enter` | Paste formatted text as plain text |
 | `Alt+1`–`9` | Paste that entry |
@@ -155,6 +159,29 @@ entry. Those that paste also leave the result on the clipboard.
   without visiting the site.
 - **JSON.** Only the space between the parts changes. Long numbers, repeated keys
   and the order of keys stay. Text that is not valid JSON does not offer this.
+
+## Text in images
+
+Type words you remember from a screenshot and search finds it, usually a second or
+so after you copied it. The image itself does not change.
+
+- **On your computer.** The text is read by [Tesseract](https://github.com/tesseract-ocr/tesseract),
+  which is part of `clipcraft.exe`. Nothing is downloaded or sent.
+- **Languages.** Vietnamese and English. Accents and case do not matter: `hoa don`
+  finds "Hoá đơn". Small, blurred or handwritten text may be misread, and images above
+  20 megapixels are not read.
+- **In the background.** Images are read one at a time, and copying does not wait
+  for it.
+- **Private copies** are never read, not even those kept by "Keep Chrome and Edge
+  copies marked not for history". An image once copied as private stays unread.
+- **Older images,** copied before ClipCraft could read them, are not read, as it did
+  not note which were private. Copy one again to have it read.
+- **Turning it off.** Untick **Find images by the text in them** in Settings. Text
+  already read stays searchable until its image is deleted; images copied meanwhile
+  are read if you turn it on again.
+
+The text is kept in the history file next to the image, and in
+[backups](#backup-and-restore).
 
 ## Collections
 
@@ -263,6 +290,7 @@ The window's ⋯ menu › Settings changes the rest, saved at once in the
 | Start with Windows | off | Starts ClipCraft hidden in the tray when you sign in; see below |
 | Quick-paste with Alt+1 to Alt+9 | on | Off hides the hints and the shortcuts |
 | Keep Chrome and Edge copies marked not for history | off | Keeps Incognito and InPrivate copies; password-manager exclusions still apply |
+| Find images by the text in them | on | Reads the text in copied images; see [Text in images](#text-in-images) |
 | Open the window | `Ctrl+Alt+V` | Its shortcut; see [Changing shortcuts](#changing-shortcuts) |
 | Open the Pinned tab | `Ctrl+Alt+Shift+V` | Its shortcut |
 | Paste the next stack entry | `Ctrl+Alt+N` | Its shortcut, taken only while a stack is active |
@@ -335,7 +363,7 @@ managers (`ExcludeClipboardContentFromMonitorProcessing`,
 `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory = 0`) is never stored.
 The one exception is opt-in: with "Keep Chrome and Edge copies marked not for
 history" on, a Chrome or Edge copy whose only mark is
-`CanIncludeInClipboardHistory = 0` is kept. Labels hide what an entry holds on
+`CanIncludeInClipboardHistory = 0` is kept, but text in such an image is not read. Labels hide what an entry holds on
 screen; they do not encrypt it, and neither does a [backup](#backup-and-restore). Nothing is sent over the network.
 
 ## Architecture
@@ -344,6 +372,7 @@ screen; they do not encrypt it, and neither does a [backup](#backup-and-restore)
 |---|---|
 | `clipcraft-core` | Entry model, colour parsing, link and JSON actions, palettes, search, retention |
 | `clipcraft-storage` | SQLite history, dedupe, thumbnails, backups |
+| `clipcraft-ocr` | Reading the text in images with Tesseract |
 | `clipcraft-platform` | Clipboard watching and writing, Ctrl+V keystroke, Start with Windows |
 | `clipcraft-win-v` | Win+V takeover through a keyboard hook |
 | `clipcraft-ui` | egui history panel |
@@ -367,4 +396,5 @@ opening a PR, and keep changes consistent with the existing crate layout.
 ## License
 
 MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and
-[LICENSE-APACHE](LICENSE-APACHE).
+[LICENSE-APACHE](LICENSE-APACHE). `clipcraft.exe` also contains Tesseract, its
+Vietnamese model and Leptonica; see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

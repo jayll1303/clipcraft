@@ -13,6 +13,7 @@ mod app_icon;
 mod backup;
 mod collections;
 mod files;
+mod image_text;
 mod instance;
 mod shortcuts;
 mod tray;
@@ -31,6 +32,7 @@ use clipcraft_win_v::{WinV, modifiers_held, numpad_digit_held, win_held};
 use eframe::egui::{self, ViewportCommand};
 use files::{AskForFile, FileRequest};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use image_text::ReadImage;
 use shortcuts::{Registrar, Shortcuts};
 
 /// Time for the previous app to take focus back before Ctrl+V is pressed.
@@ -47,6 +49,10 @@ const PARKED_POSITION: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
 /// Everything that reaches the app from other threads and the OS.
 pub enum AppEvent {
     Captured(Captured),
+    /// New content that is kept although another app marked it as private.
+    CapturedPrivate(Captured),
+    /// The text in the image with this hash, or why it could not be read.
+    ImageRead([u8; 32], Result<String, String>),
     /// Shows the window on the tab, or hides it if it already shows that tab.
     ToggleWindow(Tab),
     ShowWindow,
@@ -141,7 +147,9 @@ fn main() -> eframe::Result {
             let on_win_v = events.clone();
             let win_v = WinV::new(move || on_win_v.send(AppEvent::WinV));
             let on_capture = events.clone();
-            clipboard.watch(move |captured| on_capture.send(AppEvent::Captured(captured)));
+            clipboard.watch(move |captured, private| {
+                on_capture.send(if private { AppEvent::CapturedPrivate(captured) } else { AppEvent::Captured(captured) });
+            });
             let tray = tray::Tray::create(&events, theme).map_err(|e| eprintln!("ClipCraft tray: {e}")).ok();
             let parts = Parts {
                 store,
@@ -157,6 +165,7 @@ fn main() -> eframe::Result {
                 win_v,
                 startup: Startup::new(),
                 ask_for_file: Box::new(files::ask_with_dialog),
+                read_image: image_text::read,
                 instance,
                 dir,
                 theme,
@@ -297,6 +306,8 @@ struct Parts {
     win_v: WinV,
     startup: Startup,
     ask_for_file: AskForFile,
+    /// Reads the text in a PNG; blocks until it has.
+    read_image: ReadImage,
     instance: instance::PrimaryGuard,
     dir: PathBuf,
     theme: ThemeId,
@@ -319,6 +330,9 @@ struct ClipCraft {
     /// Whether Windows starts ClipCraft at sign-in.
     startup: Startup,
     ask_for_file: AskForFile,
+    read_image: ReadImage,
+    /// The image whose text is being read; one at a time.
+    reading_image: Option<[u8; 32]>,
     /// The file to ask for once the window can own the dialog.
     file_request: Option<FileRequest>,
     /// A file dialog is open, or what it was for is being done.
@@ -365,6 +379,8 @@ impl ClipCraft {
             win_v: parts.win_v,
             startup: parts.startup,
             ask_for_file: parts.ask_for_file,
+            read_image: parts.read_image,
+            reading_image: None,
             file_request: None,
             choosing_file: false,
             restoring: None,
@@ -397,6 +413,7 @@ impl ClipCraft {
         app.panel.reset_for_show(Tab::All);
         app.prune();
         app.reload();
+        app.read_next_image();
         app
     }
 
@@ -566,6 +583,7 @@ impl ClipCraft {
         }
         let saved = save_settings(&self.dir, &settings);
         self.report("Could not save the settings", saved);
+        self.read_next_image();
         self.show_restore();
     }
 
@@ -604,16 +622,27 @@ impl ClipCraft {
         }
     }
 
+    /// Shows what was just copied.
+    fn captured(&mut self, recorded: clipcraft_storage::Result<i64>) {
+        if let Some(id) = self.report("Could not save clipboard", recorded) {
+            self.stack.add_copy(id);
+            self.prune();
+            self.reload();
+            self.read_next_image();
+        }
+    }
+
     fn handle_event(&mut self, ctx: &egui::Context, event: AppEvent) {
         match event {
             AppEvent::Captured(captured) => {
                 let recorded = self.store.record(&captured, now());
-                if let Some(id) = self.report("Could not save clipboard", recorded) {
-                    self.stack.add_copy(id);
-                    self.prune();
-                    self.reload();
-                }
+                self.captured(recorded);
             }
+            AppEvent::CapturedPrivate(captured) => {
+                let recorded = self.store.record_private(&captured, now());
+                self.captured(recorded);
+            }
+            AppEvent::ImageRead(hash, text) => self.image_read(hash, text),
             AppEvent::ToggleWindow(tab) if self.visible && self.panel.tab() == tab => self.hide(ctx),
             AppEvent::ToggleWindow(tab) => self.show(ctx, tab),
             AppEvent::ShowWindow => self.show(ctx, Tab::All),
@@ -638,6 +667,7 @@ impl ClipCraft {
             AppEvent::ImageSaved(result) => self.image_saved(ctx, result),
             AppEvent::Quit => {
                 self.quitting = true;
+                self.stop_reading_image();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
@@ -950,6 +980,7 @@ pub(crate) mod tests {
             win_v: WinV::new(|| {}),
             startup: Startup::at(&startup_key(&dir), &dir.join("clipcraft.exe")),
             ask_for_file: Box::new(|_, _| Box::new(|| None)),
+            read_image: |_| Ok(String::new()),
             instance: instance::claim(&dir).unwrap().unwrap().serve(sender),
             dir: dir.clone(),
             theme: ThemeId::default(),
@@ -1052,6 +1083,25 @@ pub(crate) mod tests {
         assert!(!app.stack.is_active());
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "writes the system clipboard; run it in a session or window station of its own"]
+    fn a_copy_in_another_app_is_captured() {
+        let _turn = CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner);
+        let clipboard = SystemClipboard::new();
+        let (sender, captured) = channel();
+        clipboard.watch(move |content, private| drop(sender.send((content, private))));
+        let next = || captured.recv_timeout(std::time::Duration::from_secs(20)).expect("the copy");
+        let mut other = arboard::Clipboard::new().unwrap();
+        other.set_text("copied elsewhere").unwrap();
+        assert_eq!(next(), (Captured::Text("copied elsewhere".into()), false));
+        let rgba = [255, 0, 0, 255, 0, 0, 255, 255];
+        other.set_image(arboard::ImageData { width: 2, height: 1, bytes: rgba[..].into() }).unwrap();
+        let image = clipcraft_core::RgbaImage { width: 2, height: 1, rgba: rgba.into() };
+        assert_eq!(next(), (Captured::Image(image), false));
+        // Its thread lives on, but leaves the clipboard to the other tests.
+        clipboard.set_paused(true);
     }
 
     #[test]

@@ -1,5 +1,9 @@
 //! Tabs and search over the history, matching the Win+V Panel Tweaks search:
-//! a case-insensitive substring over the entry's text and label.
+//! a case-insensitive substring over the entry's text and label. Words read in
+//! images are compared without accents too, as reading mistakes them most.
+
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::entry::{Entry, EntryKind};
 
@@ -45,10 +49,16 @@ impl Tab {
     }
 }
 
+/// Lower case without accents: "Đỏ đậm" becomes "do dam".
+pub fn fold(text: &str) -> String {
+    let plain = text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase);
+    plain.map(|c| if c == 'đ' { 'd' } else { c }).collect()
+}
+
 /// The entries the tab and query show, in their given order. Every
 /// whitespace-separated word of the query must occur in the entry.
 pub fn filter_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>, tab: Tab, query: &str) -> Vec<&'a Entry> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words: Vec<(String, String)> = query.split_whitespace().map(|word| (word.to_lowercase(), fold(word))).collect();
     entries
         .into_iter()
         .filter(|entry| tab.accepts(entry))
@@ -57,14 +67,14 @@ pub fn filter_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>, tab: Tab
                 return true;
             }
             let haystack = entry.search_text();
-            words.iter().all(|word| haystack.contains(word.as_str()))
+            words.iter().all(|(word, folded)| haystack.contains(word) || entry.image_text.contains(folded))
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Tab, filter_entries};
+    use super::{Tab, filter_entries, fold};
     use crate::entry::{Captured, Entry};
 
     fn entry(id: i64, text: &str, pinned: bool) -> Entry {
@@ -78,6 +88,7 @@ mod tests {
             used_at: 0,
             image: None,
             rich: false,
+            image_text: String::new(),
         }
     }
 
@@ -98,6 +109,17 @@ mod tests {
         let mut labelled = entry(1, "sk-proj-xyz", false);
         labelled.label = Some("Staging key".into());
         assert_eq!(ids(filter_entries(&[labelled], Tab::All, "staging")), [1]);
+    }
+
+    #[test]
+    fn words_in_images_match_without_accents() {
+        assert_eq!(fold("Đường Trần HƯNG Đạo 1.250.000"), "duong tran hung dao 1.250.000");
+        let image = Entry { label: Some("Bill".into()), image_text: fold("Hoá đơn"), ..entry(1, "", false) };
+        let entries = [image, entry(2, "hoá đơn", false)];
+        assert_eq!(ids(filter_entries(&entries, Tab::All, "HÓA đơn")), [1]);
+        assert_eq!(ids(filter_entries(&entries, Tab::All, "hoa bill")), [1], "text and label together");
+        assert_eq!(ids(filter_entries(&entries, Tab::All, "hoá")), [1, 2]);
+        assert!(filter_entries(&entries, Tab::All, "phiếu").is_empty());
     }
 
     #[test]

@@ -1162,6 +1162,10 @@ fn settings_menu(ui: &mut Ui, info: &MenuInfo<'_>, actions: &mut Vec<PanelAction
             "Copies from Incognito and InPrivate windows carry this mark. Copies that password managers \
              exclude are never kept.",
         );
+    ui.checkbox(&mut next.read_images, "Find images by the text in them").on_hover_text(
+        "Reads the text in images you copy, on this computer only, one at a time in the background. \
+         Copies marked as private are not read.",
+    );
     ui.separator();
     ui.weak("Shortcuts in any app");
     for (action, shortcut) in ShortcutAction::ALL.into_iter().zip(info.shortcuts) {
@@ -1412,6 +1416,7 @@ mod tests {
             used_at: 0,
             image: None,
             rich: false,
+            image_text: String::new(),
         }
     }
 

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 clipcraft-core.workspace = true
+clipcraft-ocr.workspace = true
 clipcraft-platform.workspace = true
 clipcraft-storage.workspace = true
 clipcraft-ui.workspace = true
@@ -21,6 +22,7 @@ tray-icon.workspace = true
 
 [dev-dependencies]
 arboard.workspace = true
+image.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 winreg.workspace = true

@@ -22,7 +22,7 @@ pub use action::TextAction;
 pub use collection::Collection;
 pub use color::{ColorFormat, Rgba};
 pub use entry::{Captured, Entry, EntryKind, ImageMeta, PasteAs, RgbaImage};
-pub use filter::{Tab, filter_entries};
+pub use filter::{Tab, filter_entries, fold};
 pub use flavor::{TextFlavor, text_flavor};
 pub use palette::PaletteFormat;
 pub use restore::{CollectionState, EntryState, HistoryState, RestoreChange, RestorePlan, RestoreSummary, plan_restore};

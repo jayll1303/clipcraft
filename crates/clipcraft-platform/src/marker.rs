@@ -6,6 +6,8 @@
 
 pub enum Privacy {
     Allowed,
+    /// Another app marked the content as private, but the user keeps such copies.
+    KeptPrivate,
     /// Another app marked the content as not for clipboard history.
     Private,
     /// The clipboard is held by another app; try again on the next poll.
@@ -30,7 +32,7 @@ mod imp {
     }
 
     /// With `include_browser_private`, a Chromium copy whose only marker is
-    /// "not for clipboard history" is allowed; explicit exclusions still win.
+    /// "not for clipboard history" is kept as private; explicit exclusions still win.
     pub fn privacy(include_browser_private: bool) -> Privacy {
         let Ok(_open) = clipboard_win::Clipboard::new_attempts(10) else { return Privacy::Busy };
         let available = |name: &str| clipboard_win::register_format(name).filter(|f| clipboard_win::is_format_avail(f.get()));
@@ -78,7 +80,11 @@ pub use imp::{current, privacy};
 /// and the user opted in to such copies.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn decide(not_for_history: bool, opted_in_chromium: bool) -> Privacy {
-    if not_for_history && !opted_in_chromium { Privacy::Private } else { Privacy::Allowed }
+    match (not_for_history, opted_in_chromium) {
+        (false, _) => Privacy::Allowed,
+        (true, true) => Privacy::KeptPrivate,
+        (true, false) => Privacy::Private,
+    }
 }
 
 /// Whether any clipboard format name shows a Chromium copy.
@@ -97,7 +103,7 @@ mod tests {
     fn only_opted_in_chromium_copies_pass_the_history_marker() {
         assert!(matches!(decide(false, false), Privacy::Allowed));
         assert!(matches!(decide(true, false), Privacy::Private));
-        assert!(matches!(decide(true, true), Privacy::Allowed));
+        assert!(matches!(decide(true, true), Privacy::KeptPrivate));
     }
 
     #[test]

@@ -173,7 +173,8 @@ mod tests {
             assert_eq!((entries[2].created_at, entries[2].used_at), (1, 2));
             assert_eq!((store.image_png(7).unwrap(), store.thumbnail(7).unwrap()), (Some(vec![0xAA]), Some(vec![0xBB])));
             let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-            assert_eq!(version, 4);
+            assert_eq!(version, crate::SCHEMA_VERSION);
+            assert_eq!(store.next_unread_image().unwrap(), None, "nobody knows whether it was private");
             if store.collections().unwrap().is_empty() {
                 store.create_collection_with("Brand", 6, 7).unwrap();
             }

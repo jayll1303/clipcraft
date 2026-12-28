@@ -67,9 +67,10 @@ impl SystemClipboard {
     }
 
     /// Calls `on_capture` from a background thread for each new clipboard
-    /// content that is not marked private. Content already on the clipboard
+    /// content that may be kept, and whether it is marked private all the same;
+    /// see [`SystemClipboard::set_include_browser_private`]. Content already on the clipboard
     /// at start is skipped.
-    pub fn watch(&self, mut on_capture: impl FnMut(Captured) + Send + 'static) {
+    pub fn watch(&self, mut on_capture: impl FnMut(Captured, bool) + Send + 'static) {
         let this = self.clone();
         *this.lock_last_seen() = marker::current();
         thread::Builder::new()
@@ -77,8 +78,8 @@ impl SystemClipboard {
             .spawn(move || {
                 loop {
                     thread::sleep(POLL_INTERVAL);
-                    if let Some(captured) = this.poll() {
-                        on_capture(captured);
+                    if let Some((captured, private)) = this.poll() {
+                        on_capture(captured, private);
                     }
                 }
             })
@@ -89,27 +90,45 @@ impl SystemClipboard {
         self.last_seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn poll(&self) -> Option<Captured> {
+    fn poll(&self) -> Option<(Captured, bool)> {
+        let privacy = || marker::privacy(self.include_browser_private.load(Ordering::Relaxed));
+        self.poll_from(marker::current, privacy, read_content)
+    }
+
+    /// `current` gives the clipboard's change marker, `privacy` and `read` look
+    /// at what is on it.
+    fn poll_from(
+        &self,
+        current: impl Fn() -> Option<u64>,
+        privacy: impl FnOnce() -> marker::Privacy,
+        read: impl FnOnce() -> Option<Captured>,
+    ) -> Option<(Captured, bool)> {
         let mut last_seen = self.lock_last_seen();
-        let current = marker::current()?;
-        if *last_seen == Some(current) {
+        let seen = current()?;
+        if *last_seen == Some(seen) {
             return None;
         }
         if self.is_paused() {
-            *last_seen = Some(current);
+            *last_seen = Some(seen);
             return None;
         }
-        match marker::privacy(self.include_browser_private.load(Ordering::Relaxed)) {
+        let private = match privacy() {
             marker::Privacy::Busy => return None,
             marker::Privacy::Private => {
-                *last_seen = Some(current);
+                *last_seen = Some(seen);
                 return None;
             }
-            marker::Privacy::Allowed => {}
+            marker::Privacy::Allowed => false,
+            marker::Privacy::KeptPrivate => true,
+        };
+        let captured = read();
+        // Something was copied meanwhile, perhaps marked private: what was read
+        // may be that, so look at it afresh on the next poll.
+        if current() != Some(seen) {
+            return None;
         }
-        let captured = read_content();
-        *last_seen = Some(current);
-        captured
+        *last_seen = Some(seen);
+        Some((captured?, private))
     }
 
     /// Puts `content` on the clipboard without capturing it as new.
@@ -176,4 +195,47 @@ pub fn send_paste_keystroke() -> Result<()> {
 pub fn cursor_position() -> Option<(i32, i32)> {
     use enigo::{Enigo, Mouse, Settings};
     Enigo::new(&Settings::default()).ok()?.location().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use clipcraft_core::Captured;
+
+    use super::SystemClipboard;
+    use super::marker::Privacy;
+
+    fn text(text: &str) -> Option<Captured> {
+        Some(Captured::Text(text.into()))
+    }
+
+    #[test]
+    fn a_private_copy_made_while_reading_is_not_kept() {
+        let clipboard = SystemClipboard::new();
+        let number = Cell::new(1);
+        let current = || Some(number.get());
+        let replaced = || {
+            number.set(2);
+            text("secret")
+        };
+        assert_eq!(clipboard.poll_from(current, || Privacy::Allowed, replaced), None);
+        assert_eq!(clipboard.poll_from(current, || Privacy::Private, || panic!("read a private copy")), None);
+        number.set(3);
+        assert_eq!(clipboard.poll_from(current, || Privacy::KeptPrivate, || text("kept")), Some((text("kept").unwrap(), true)));
+        assert_eq!(clipboard.poll_from(current, || Privacy::Allowed, || panic!("read twice")), None);
+    }
+
+    #[test]
+    fn an_ordinary_copy_made_while_reading_is_kept_on_the_next_poll() {
+        let clipboard = SystemClipboard::new();
+        let number = Cell::new(1);
+        let current = || Some(number.get());
+        let replaced = || {
+            number.set(2);
+            text("old")
+        };
+        assert_eq!(clipboard.poll_from(current, || Privacy::Allowed, replaced), None);
+        assert_eq!(clipboard.poll_from(current, || Privacy::Allowed, || text("new")), Some((text("new").unwrap(), false)));
+    }
 }

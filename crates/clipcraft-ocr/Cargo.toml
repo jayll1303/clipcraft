@@ -1,0 +1,15 @@
+[package]
+name = "clipcraft-ocr"
+description = "Reads the text in images for ClipCraft, on the device."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+image.workspace = true
+tesseract-rs.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

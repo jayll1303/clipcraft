@@ -17,6 +17,8 @@ pub struct EntryState {
     pub used_at: i64,
     /// Bytes of the stored PNG; 0 for text.
     pub image_bytes: u64,
+    /// An image whose text must not be read.
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub enum RestoreChange {
     Add { backup_id: i64, used_at: i64 },
     /// Give the entry that is already here this pin and label.
     Update { id: i64, pinned: bool, label: Option<String> },
+    /// Never read the text in the image that is already here.
+    MarkPrivate { id: i64 },
     AddCollection { name: String },
     /// Put the entry with this content at the end of the collection.
     Collect { collection: String, hash: [u8; 32] },
@@ -57,6 +61,8 @@ pub struct RestoreSummary {
     pub labelled: usize,
     /// How many of those had another label.
     pub relabelled: usize,
+    /// Images already here that become private.
+    pub made_private: usize,
     /// New collections.
     pub collections: usize,
     /// Entries put in a collection that is already here.
@@ -68,7 +74,7 @@ pub struct RestoreSummary {
 impl RestoreSummary {
     /// Whether the history stays exactly as it is.
     pub fn changes_nothing(&self) -> bool {
-        self.added + self.pinned + self.labelled + self.collections + self.collected == 0
+        self.added + self.pinned + self.labelled + self.made_private + self.collections + self.collected == 0
     }
 }
 
@@ -130,7 +136,8 @@ fn kept_hashes(history: &HistoryState) -> HashSet<[u8; 32]> {
     history.entries.iter().filter(|e| e.pinned || collected.contains(&e.id)).map(|e| e.hash).collect()
 }
 
-/// The pin and label that an entry already here gets from the backup.
+/// The pin, label and private mark that an entry already here gets from the
+/// backup.
 fn plan_update(plan: &mut RestorePlan, existing: &EntryState, entry: &EntryState) {
     let pins = entry.pinned && !existing.pinned;
     let labels = entry.label.is_some() && entry.label != existing.label;
@@ -142,6 +149,10 @@ fn plan_update(plan: &mut RestorePlan, existing: &EntryState, entry: &EntryState
     if pins || labels {
         let label = entry.label.clone().or_else(|| existing.label.clone());
         plan.changes.push(RestoreChange::Update { id: existing.id, pinned: existing.pinned || pins, label });
+    }
+    if entry.private && !existing.private {
+        plan.summary.made_private += 1;
+        plan.changes.push(RestoreChange::MarkPrivate { id: existing.id });
     }
 }
 
@@ -181,7 +192,7 @@ mod tests {
     }
 
     fn entry(id: i64, content: u8) -> EntryState {
-        EntryState { id, hash: [content; 32], pinned: false, label: None, used_at: NOW - id, image_bytes: 0 }
+        EntryState { id, hash: [content; 32], pinned: false, label: None, used_at: NOW - id, image_bytes: 0, private: false }
     }
 
     fn labelled(id: i64, content: u8, label: &str) -> EntryState {

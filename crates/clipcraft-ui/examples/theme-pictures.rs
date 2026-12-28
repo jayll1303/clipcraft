@@ -45,6 +45,7 @@ fn samples(photo_bytes: u64) -> Vec<Entry> {
         used_at: 0,
         image: None,
         rich: false,
+        image_text: String::new(),
     };
     let photo = ImageMeta { width: 480, height: 300, bytes: photo_bytes };
     vec![
